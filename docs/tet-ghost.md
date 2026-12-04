@@ -17,7 +17,7 @@ Chaque entraînement couvre 900 époques. E3 reprend le checkpoint 600 d’E2 et
 
 ## Stockage
 
-`bin/conf/papier_ghost/base.yaml` définit `campaign_dir` à `/work/m24046/m24046mrcr/paper_ghost_pyg`. La campagne réutilise les trajectoires historiques dans `/work/m24046/m24046mrcr/dataset_Tet_short_ghost`. Les graphes physiques régénérés sont dans `paper_ghost_pyg/graphs/`, avec les mêmes nœuds ×8 pour les six expériences et les arêtes projetées ×16 et ×32 pour E4–E6. Les poids et la normalisation de chaque expérience sont dans `E1/Seed0/` à `E6/Seed0/`. Les métriques et données de figures sont séparées dans `article_results/E*/Seed0/eval-900/`. Un lancement normal protège son dossier de sortie existant ; le mode `resume` est le seul à le réutiliser.
+`bin/conf/papier_ghost/base.yaml` définit `campaign_dir` à `/work/m24046/m24046mrcr/paper_ghost_pyg`. La campagne réutilise les trajectoires historiques dans `/work/m24046/m24046mrcr/dataset_Tet_short_ghost`. Les graphes physiques régénérés sont dans `paper_ghost_pyg/graphs_fond/`, avec les mêmes nœuds ×8 pour les six expériences et les arêtes projetées ×16 et ×32 pour E4–E6. Ceux de `paper_ghost_pyg/graphs/` reproduisent la campagne DGL, avec une cote du fond nulle, et n’ont servi qu’à vérifier la parité au commit `58aade5`. Les poids et la normalisation de chaque expérience sont dans `E1/Seed0/` à `E6/Seed0/`. Les métriques et données de figures sont séparées dans `article_results/E*/Seed0/eval-900/`. Un lancement normal protège son dossier de sortie existant ; le mode `resume` est le seul à le réutiliser.
 
 ## Installer l’environnement PyG
 
@@ -47,64 +47,15 @@ Le dataset historique a été inventorié sur Turpan avec 56 fenêtres courtes 3
 sbatch -J graphes-PyG prepare_tet_ghost_graphs.sh
 ```
 
-Le job écrit `Mesh8_base.pt` et `Multimesh_8_32.pt` et refuse de remplacer un dossier `paper_ghost_pyg/graphs` existant. Chaque fichier contient `num_nodes`, `edge_index` orienté source → destination, `edge_attr` et `static`. Après succès, enregistre dans le même dossier `inlet_section.yaml`, les longueurs P1 de la section d’entrée lues par E8 et E9. Le log doit donner 24,642 m, 0,502 m et 134,844 m pour les sommets `3751`, `3756` et `12770`.
+Le job écrit `Mesh8_base.pt` et `Multimesh_8_32.pt` et refuse de remplacer un dossier `paper_ghost_pyg/graphs_fond` existant. Chaque fichier contient `num_nodes`, `edge_index` orienté source → destination, `edge_attr` et `static`. Le Strickler et la cote du fond sont interpolés linéairement depuis le maillage fin. Les sommets ×8 hors de l’enveloppe du maillage fin prennent les deux valeurs du sommet fin le plus proche. Le log donne les intervalles du Strickler et de la cote et doit lister les sommets `3`, `6` et `78`. Le job refuse une cote du fond constante. Après succès, enregistre dans le même dossier `inlet_section.yaml`, les longueurs P1 de la section d’entrée lues par E8 et E9. Le log doit donner 24,642 m, 0,502 m et 134,844 m pour les sommets `3751`, `3756` et `12770`.
 
 ```bash
 sbatch -J section-PyG prepare_tet_ghost_graphs.sh --export-inlet-section
 ```
 
-Soumets ensuite le contrôle. Il vérifie les chemins d’entraînement, les graphes, l’alignement du débit au ghost node et les incréments à l’entrée. Il exécute des batches à un pas et en pushforward sur un GPU et vérifie la conservation de la normalisation lors d’une reprise de test E5 vers E6.
-
-```bash
-sbatch test_turpan_gnn.sh
-```
-
-## Vérifier la parité avec DGL
-
-Trois contrôles lisent des résultats de DGL sans en dépendre. Ils établissent que le code porté fait la même chose avant de relancer les entraînements. Le premier lit la référence `tet-dgl-reference.pt`, fichier de tenseurs PyTorch exporté par le job DGL `137635` au commit `872a62e` du dépôt `gnn_modulus_test`. Elle se lit avec `torch.load(path, map_location="cpu", weights_only=True)` et contient les poids, les graphes physiques ×8 et multimesh, les entrées et cibles normalisées, les indices temporels et deux pas de rollout E9 en FP32 sur deux crues. Les chemins des hydrogrammes identifient les deux crues sur Turpan. La référence et les sorties des jobs de portage sont dans `$pyg_artifacts`.
-
-Depuis `bin/` sur la frontale, soumets le test E9 avec la référence et le fichier de résultat à créer. Il effectue un batch à un pas et recharge un checkpoint temporaire pour le pushforward, ce qui vérifie un pas d’optimisation et une reprise sur CUDA. Il charge ensuite les poids DGL dans le modèle PyG et rejoue les deux pas, d’abord sur les tenseurs exportés par DGL, puis sur le batch que le dataset reconstruit à partir des graphes régénérés, des trajectoires et des hydrogrammes. Ce second résultat est enregistré dans `tet-pyg-result.pt`.
-
-```bash
-sbatch -J parite-PyG -o "$pyg_artifacts/%x-%j.out" -e "$pyg_artifacts/%x-%j.err" \
-  test_turpan_gnn.sh --dgl-reference "$pyg_artifacts/tet-dgl-reference.pt" "$pyg_artifacts/tet-pyg-result.pt"
-```
-
-Le job compare les graphes ×8 et multimesh régénérés à ceux de la référence : les arêtes doivent être identiques et dans le même ordre, les attributs d’arêtes et de nœuds égaux à 1e-6. Il lance ensuite `compare_tet_pyg.py` sur les deux rejeux et réussit si chacun affiche `Parité DGL/PyG vérifiée sur les deux pas de rollout E9.` Les arêtes et le masque des ghosts doivent être identiques. Les entrées, cibles et attributs d’arêtes sont comparés à 1e-6, les incréments et états à 1e-4 en relatif et 1e-5 en absolu. La comparaison se relance à la main sur les deux fichiers.
-
-```bash
-python bin/compare_tet_pyg.py tet-dgl-reference.pt tet-pyg-result.pt
-```
-
-Le deuxième contrôle porte sur les jeux d’entraînement complets. Pour chaque phase à un pas (E1, E2, E4, E5, E7, E8_point, E8 et E9), il construit le dataset des 40 crues et compare sa normalisation aux fichiers `node_stats.json`, `edge_stats.json` et `source_stats.json` écrits par l’entraînement DGL dans `E*/Seed0/` de sa campagne. Ces fichiers couvrent la hauteur, les vitesses, leurs incréments, le Strickler, la cote du fond, les attributs d’arêtes et les débits `q`, `q_next` et `q_0`. Chaque écart est rapporté au plus grand de la moyenne absolue et de l’écart-type DGL de la variable et doit rester sous 1e-5. Le job exécute aussi un batch d’entraînement par configuration.
-
-```bash
-dgl_campaign=/work/m24046/m24046mrcr/paper_ghost
-sbatch -J stats-PyG -o "$pyg_artifacts/%x-%j.out" -e "$pyg_artifacts/%x-%j.err" \
-  test_turpan_gnn.sh --dgl-campaign "$dgl_campaign"
-```
-
-Le troisième contrôle recharge les modèles entraînés avec DGL et refait leur évaluation sur les 16 crues de test, pour chaque mode d’injection du débit. Avec `--dgl-campaign`, l’évaluation lit le checkpoint et la normalisation dans `$dgl_campaign/E*/Seed0/` et écrit dans `article_results/E*/Seed0/eval-900-dgl/` de la campagne PyG. Elle compare ensuite chaque `*_by_event.csv` à celui de `$dgl_campaign/article_results/E*/Seed0/eval-900/`. Le log donne l’écart maximal par métrique et le job échoue si une valeur s’écarte de plus de 1e-3 en relatif et 1e-6 en absolu. Les évaluations DGL à un pas existent à l’époque 600 pour E8_point, E8 et E9. Elles donnent un contrôle court, sans accumulation des écarts d’arrondi le long du rollout.
-
-```bash
-for exp in E8_point E8 E9; do
-  sbatch -J "parite-$exp-un-pas" eval_tet_ghost.sh "papier_ghost/$exp" 600 --one-step --dgl-campaign "$dgl_campaign"
-done
-for exp in E1 E2 E3 E4 E5 E6 E7 E8_point E8 E9; do
-  sbatch -J "parite-$exp" eval_tet_ghost.sh "papier_ghost/$exp" 900 --dgl-campaign "$dgl_campaign"
-done
-```
-
-La comparaison de deux dossiers d’évaluation se relance à la main avec la bibliothèque standard de Python.
-
-```bash
-python3 compare_tet_metrics.py "$dgl_campaign/article_results/E9/Seed0/eval-900" \
-  /work/m24046/m24046mrcr/paper_ghost_pyg/article_results/E9/Seed0/eval-900-dgl
-```
-
 ## Entraîner
 
-Après succès du contrôle, soumets les quatre entraînements à un pas. E2 et E5 passent en premier pour produire les checkpoints de reprise. Les options `-J` identifient l’expérience dans les fichiers `.out` et `.err`.
+Après la préparation des graphes et de la section, soumets les quatre entraînements à un pas. E2 et E5 passent en premier pour produire les checkpoints de reprise. Les options `-J` identifient l’expérience dans les fichiers `.out` et `.err`.
 
 ```bash
 for exp in E2 E5 E1 E4; do

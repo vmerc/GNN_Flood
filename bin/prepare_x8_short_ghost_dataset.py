@@ -258,21 +258,22 @@ def build_x8_base_dataset(
         raise ValueError("No prescribed-stage boundary node on the projected ×8 mesh.")
     print("Inlet ×8 (zero-based):", inlet_node_lists)
 
-    try:
-        friction = read_scalar_field(x8_mesh, "FROTTEMENT")
-    except Exception:
-        friction = interpolate_field(
-            read_scalar_field(fine_mesh, "FROTTEMENT"),
-            interpolation_plan,
-        )
-
-    try:
-        bottom = read_scalar_field(x8_mesh, "FOND")
-    except Exception:
-        bottom = interpolate_field(
-            read_scalar_field(fine_mesh, "FOND"),
-            interpolation_plan,
-        )
+    # Mesh8_corrige.slf n'a pas de FROTTEMENT et son FOND est nul : interpoler les deux champs du
+    # maillage fin, avec le sommet fin le plus proche hors de son enveloppe, comme pour les graphes ×8
+    # antérieurs aux ghost nodes.
+    outside = ~interpolation_plan["valid_mask"]
+    _, nearest = KDTree(add_mesh_info(fine_mesh)[0]).query(x8_xy[outside])
+    fine_friction = read_scalar_field(fine_mesh, "FROTTEMENT")
+    friction = interpolate_field(fine_friction, interpolation_plan)
+    friction[outside] = fine_friction[nearest]
+    fine_bottom = read_scalar_field(fine_mesh, "FOND")
+    bottom = interpolate_field(fine_bottom, interpolation_plan)
+    bottom[outside] = fine_bottom[nearest]
+    print(
+        f"Strickler ×8 de {friction.min():.2f} à {friction.max():.2f}, cote du fond de {bottom.min():.2f} "
+        f"à {bottom.max():.2f} m, sommets hors du maillage fin pris au plus proche : "
+        f"{np.flatnonzero(outside).tolist()}"
+    )
 
     graph = get_mesh_graph(x8_mesh.tri)
     static_features = np.concatenate([x8_node_types, friction, bottom], axis=1).astype(np.float32)

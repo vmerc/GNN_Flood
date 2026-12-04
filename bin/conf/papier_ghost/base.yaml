@@ -1,7 +1,7 @@
 # @package _global_
 
 campaign_dir: /work/m24046/m24046mrcr/paper_ghost_pyg
-graph_dir: ${campaign_dir}/graphs
+graph_dir: ${campaign_dir}/graphs_fond  # graphs/ : graphes de parité, cote du fond nulle comme DGL.
 article_results_dir: ${campaign_dir}/article_results
 dataset_dir: /work/m24046/m24046mrcr/dataset_Tet_short_ghost
 short_data_dir: ${dataset_dir}/x8_short

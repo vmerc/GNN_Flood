@@ -59,6 +59,9 @@ def check_graphs(base_graph, multimesh) -> None:
         )
 
     torch.testing.assert_close(multimesh["static"], base_graph["static"])
+    bottom = base_graph["static"][:, 5]
+    if bottom.min() == bottom.max():
+        raise ValueError("Cote du fond constante sur le graphe ×8 : vérifier FOND dans le maillage fin.")
 
     src, dst = multimesh["edge_index"]
     self_loops = int(torch.count_nonzero(src == dst).item())
