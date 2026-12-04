@@ -481,7 +481,13 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--one-step", action="store_true", help="Repartir de l'état de référence à chaque pas.")
     modes.add_argument("--diagnostic-against", metavar="CONFIG", help="Comparer les erreurs spatiales de deux modèles.")
+    parser.add_argument(
+        "--dgl-campaign", type=Path, metavar="DOSSIER",
+        help="Évaluer les poids de la campagne DGL et comparer les métriques à celles qu'elle a obtenues.",
+    )
     args = parser.parse_args()
+    if args.dgl_campaign and args.diagnostic_against:
+        parser.error("--dgl-campaign ne s'applique pas au diagnostic spatial.")
     print(f"Epoch: {args.epoch}")
     with initialize_config_dir(config_dir=str(BIN_DIR / "conf"), version_base=None):
         cfg = compose(config_name=args.config)
@@ -505,22 +511,35 @@ def main():
         )
         return
 
+    eval_name = f"eval-{args.epoch}-one-step" if args.one_step else f"eval-{args.epoch}"
+    output_dir = result_root / eval_name
+    if args.dgl_campaign:
+        from compare_tet_metrics import compare_metrics
+
+        # Parité avec DGL : ses poids et sa normalisation, résultats à part de ceux des poids PyG.
+        run = Path(experiment) / f"Seed{cfg.seed}"
+        cfg.ckpt_path = str(args.dgl_campaign / run)
+        dgl_results = args.dgl_campaign / "article_results" / run / eval_name
+        if not dgl_results.is_dir():
+            raise FileNotFoundError(f"Évaluation DGL de référence introuvable : {dgl_results}")
+        output_dir = result_root / f"{eval_name}-dgl"
+
     model = load_source_model(cfg, args.config, args.epoch, device)
     n_steps = MAIN_HOURS * steps_per_hour
     if args.one_step:
         ds = build_test_dataset(cfg, n_steps)
         with closing(TelemacFile(cfg.coarse_mesh_path)) as coarse_mesh:
             rows = evaluate_one_step(model, ds, coarse_mesh.tri, n_steps, device)
-        output_dir = result_root / f"eval-{args.epoch}-one-step"
         output_dir.mkdir(parents=True)
         print(f"Résultats à un pas ({cfg.dt_seconds / 60:g} min) dans {output_dir}")
         write_results(rows, output_dir, "metrics", STATE_METRICS + ("mse_delta_norm",), time_column="start_time_h")
+        if args.dgl_campaign:
+            compare_metrics(dgl_results, output_dir)
         return
 
     fine_res_dir = Path(cfg.fine_res_dir)
     # ÉVALUATION PRINCIPALE : 16 crues et horizons horaires de 1 à 12 h.
     ds = build_test_dataset(cfg, n_steps + 1)
-    output_dir = result_root / f"eval-{args.epoch}"
     # ÉCRIRE les métriques séparément des checkpoints, sans remplacer un résultat existant.
     output_dir.mkdir(parents=True)
     print(f"Résultats : {output_dir}")
@@ -537,6 +556,8 @@ def main():
             ds = build_test_dataset(cfg, FULL_HOURS * steps_per_hour, full=True)
             rows = evaluate(model, ds, fine_res_dir, coarse_tri, steps_per_hour, device, experiment, output_dir, full=True)
             write_results(rows, output_dir, "metrics_long", STATE_METRICS)
+    if args.dgl_campaign:
+        compare_metrics(dgl_results, output_dir)
 
 
 if __name__ == "__main__":

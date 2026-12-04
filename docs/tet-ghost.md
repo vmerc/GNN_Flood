@@ -61,7 +61,7 @@ sbatch test_turpan_gnn.sh
 
 ## Vérifier la parité avec DGL
 
-Ce contrôle est le seul à lire un résultat de DGL : la référence `tet-dgl-reference.pt`, fichier de tenseurs PyTorch exporté par le job DGL `137635` au commit `872a62e` du dépôt `gnn_modulus_test`. Elle se lit avec `torch.load(path, map_location="cpu", weights_only=True)` et contient les poids, les graphes physiques ×8 et multimesh, les entrées et cibles normalisées, les indices temporels et deux pas de rollout E9 en FP32 sur deux crues. Les chemins des hydrogrammes identifient les deux crues sur Turpan. La référence et les sorties des jobs de portage sont dans `$pyg_artifacts`.
+Trois contrôles lisent des résultats de DGL sans en dépendre. Ils établissent que le code porté fait la même chose avant de relancer les entraînements. Le premier lit la référence `tet-dgl-reference.pt`, fichier de tenseurs PyTorch exporté par le job DGL `137635` au commit `872a62e` du dépôt `gnn_modulus_test`. Elle se lit avec `torch.load(path, map_location="cpu", weights_only=True)` et contient les poids, les graphes physiques ×8 et multimesh, les entrées et cibles normalisées, les indices temporels et deux pas de rollout E9 en FP32 sur deux crues. Les chemins des hydrogrammes identifient les deux crues sur Turpan. La référence et les sorties des jobs de portage sont dans `$pyg_artifacts`.
 
 Depuis `bin/` sur la frontale, soumets le test E9 avec la référence et le fichier de résultat à créer. Il effectue un batch à un pas et recharge un checkpoint temporaire pour le pushforward, ce qui vérifie un pas d’optimisation et une reprise sur CUDA. Il charge ensuite les poids DGL dans le modèle PyG et rejoue les deux pas, d’abord sur les tenseurs exportés par DGL, puis sur le batch que le dataset reconstruit à partir des graphes régénérés, des trajectoires et des hydrogrammes. Ce second résultat est enregistré dans `tet-pyg-result.pt`.
 
@@ -74,6 +74,32 @@ Le job compare les graphes ×8 et multimesh régénérés à ceux de la référe
 
 ```bash
 python bin/compare_tet_pyg.py tet-dgl-reference.pt tet-pyg-result.pt
+```
+
+Le deuxième contrôle porte sur les jeux d’entraînement complets. Pour chaque phase à un pas (E1, E2, E4, E5, E7, E8_point, E8 et E9), il construit le dataset des 40 crues et compare sa normalisation aux fichiers `node_stats.json`, `edge_stats.json` et `source_stats.json` écrits par l’entraînement DGL dans `E*/Seed0/` de sa campagne. Ces fichiers couvrent la hauteur, les vitesses, leurs incréments, le Strickler, la cote du fond, les attributs d’arêtes et les débits `q`, `q_next` et `q_0`. Chaque écart est rapporté au plus grand de la moyenne absolue et de l’écart-type DGL de la variable et doit rester sous 1e-5. Le job exécute aussi un batch d’entraînement par configuration.
+
+```bash
+dgl_campaign=/work/m24046/m24046mrcr/paper_ghost
+sbatch -J stats-PyG -o "$pyg_artifacts/%x-%j.out" -e "$pyg_artifacts/%x-%j.err" \
+  test_turpan_gnn.sh --dgl-campaign "$dgl_campaign"
+```
+
+Le troisième contrôle recharge les modèles entraînés avec DGL et refait leur évaluation sur les 16 crues de test, pour chaque mode d’injection du débit. Avec `--dgl-campaign`, l’évaluation lit le checkpoint et la normalisation dans `$dgl_campaign/E*/Seed0/` et écrit dans `article_results/E*/Seed0/eval-900-dgl/` de la campagne PyG. Elle compare ensuite chaque `*_by_event.csv` à celui de `$dgl_campaign/article_results/E*/Seed0/eval-900/`. Le log donne l’écart maximal par métrique et le job échoue si une valeur s’écarte de plus de 1e-3 en relatif et 1e-6 en absolu. Les évaluations DGL à un pas existent à l’époque 600 pour E8_point, E8 et E9. Elles donnent un contrôle court, sans accumulation des écarts d’arrondi le long du rollout.
+
+```bash
+for exp in E8_point E8 E9; do
+  sbatch -J "parite-$exp-un-pas" eval_tet_ghost.sh "papier_ghost/$exp" 600 --one-step --dgl-campaign "$dgl_campaign"
+done
+for exp in E1 E2 E3 E4 E5 E6 E7 E8_point E8 E9; do
+  sbatch -J "parite-$exp" eval_tet_ghost.sh "papier_ghost/$exp" 900 --dgl-campaign "$dgl_campaign"
+done
+```
+
+La comparaison de deux dossiers d’évaluation se relance à la main avec la bibliothèque standard de Python.
+
+```bash
+python3 compare_tet_metrics.py "$dgl_campaign/article_results/E9/Seed0/eval-900" \
+  /work/m24046/m24046mrcr/paper_ghost_pyg/article_results/E9/Seed0/eval-900-dgl
 ```
 
 ## Entraîner

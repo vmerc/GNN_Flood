@@ -37,6 +37,10 @@ group.add_argument(
     "--dgl-reference", type=Path, nargs=2, metavar=("REFERENCE", "RESULTAT"),
     help="Contrôler E9, rejouer la référence DGL avec ses poids et écrire les tenseurs PyG dans RESULTAT.",
 )
+group.add_argument(
+    "--dgl-campaign", type=Path, metavar="DOSSIER",
+    help="Comparer la normalisation des 40 crues d'entraînement à celle de la campagne DGL.",
+)
 args = parser.parse_args()
 if args.dgl_reference is not None:
     # Chemins absolus : l'import du dataset change de répertoire courant.
@@ -59,7 +63,7 @@ from train_push_source_nodes import SourceNodeTrainer, seed_everything
 from physicsnemo.distributed.manager import DistributedManager
 from physicsnemo.launch.logging import PythonLogger, RankZeroLoggingWrapper
 from physicsnemo.launch.utils import save_checkpoint
-from python.create_dgl_dataset import NodeType, collate_source_sequences
+from python.create_dgl_dataset import NodeType, collate_source_sequences, load_json
 from python.eval_rollout import RolloutContext, build_rollout_context
 from python.ghost_nodes import edge_features_with_ghost_forcing
 from python.python_code.data_manip.extraction.telemac_file import TelemacFile
@@ -77,7 +81,11 @@ if not conf_dir.is_dir():
 with hydra.initialize_config_dir(version_base=None, config_dir=str(conf_dir)):
     e1 = hydra.compose(config_name="papier_ghost/E1")
     e5 = hydra.compose(config_name="papier_ghost/E5")
-    if check_section:
+    if args.dgl_campaign is not None:
+        # Les phases à un pas écrivent la normalisation ; les pushforward la reprennent.
+        names = ("E2", "E4", "E7_one_step", "E8_point_one_step", "E8_one_step", "E9_one_step")
+        configs = [e1, e5, *(hydra.compose(config_name=f"papier_ghost/{name}") for name in names)]
+    elif check_section:
         names = ("E9_one_step", "E9") if check_e9 else ("E8_one_step", "E8", "E8_point_one_step", "E8_point")
         configs = [hydra.compose(config_name=f"papier_ghost/{name}") for name in names]
     else:
@@ -188,6 +196,29 @@ def check_inlet_forcing(dataset, cfg, event_size, start):
     print(f"{cfg.experiment}: apports vérifiés par sommet, par crue dans le batch et aux deux pas du rollout")
 
 
+def compare_stats_with_dgl(cfg):
+    """Compare la normalisation du jeu d'entraînement complet à celle écrite par l'entraînement DGL."""
+    reference_dir = args.dgl_campaign / cfg.experiment / f"Seed{cfg.seed}"
+    for filename in ("node_stats.json", "edge_stats.json", "source_stats.json"):
+        new, old = (
+            {key: value.item() for key, value in load_json(folder / filename).items()}
+            for folder in (Path(cfg.ckpt_path), reference_dir)
+        )
+        assert new.keys() == old.keys(), (cfg.experiment, filename, sorted(new.keys() ^ old.keys()))
+        gaps = {}
+        for key in old:
+            # Écart rapporté à l'échelle de la variable : une moyenne peut être proche de zéro.
+            name = key.removesuffix("_std")
+            scale = max(abs(old[name]), old[f"{name}_std"])
+            gaps[key] = abs(new[key] - old[key]) / (scale or 1.0)
+        worst = max(gaps, key=gaps.get)
+        print(f"{cfg.experiment}: {filename} comparé à DGL, {len(gaps)} valeurs, "
+              f"écart max {gaps[worst]:.1e} de l'échelle ({worst})")
+        # « not gap <= seuil » refuse aussi une statistique devenue NaN.
+        outside = {key: (new[key], old[key]) for key, gap in gaps.items() if not gap <= 1e-5}
+        assert not outside, (cfg.experiment, filename, outside)
+
+
 @torch.inference_mode()
 def replay_dgl_reference(reference_path, result_path, replay_path, trainer, event_size, start):
     """Rejoue avec les poids DGL les deux pas de rollout figés sur deux crues."""
@@ -292,6 +323,8 @@ with TemporaryDirectory(prefix=".check-") as temp_dir:
         np.testing.assert_allclose(inlet_states[:-1] + inlet_deltas[:-1], inlet_states[1:], atol=1e-5)
 
         event_count = 2 if check_section else 1
+        if args.dgl_campaign is not None:
+            event_count = len(cfg.dynamic_dir)
         cfg.dynamic_dir = cfg.dynamic_dir[:event_count]
         cfg.hydro_dir = cfg.hydro_dir[:event_count]
         cfg.ckpt_path = str(run_dir / f"test-{experiment}")
@@ -307,6 +340,8 @@ with TemporaryDirectory(prefix=".check-") as temp_dir:
         event_size = len(samples) - cfg.sequence_length + 1
         assert len(dataset) == event_size * event_count
         check_projected_geometry(dataset, coarse_tri)
+        if args.dgl_campaign is not None:
+            compare_stats_with_dgl(cfg)
 
         hydro = dataset.hydrographs[cfg.hydro_dir[0]]
         seen_q = np.array([dataset[i][0]["x_src"][0].tolist() for i in range(event_size)])
