@@ -1,0 +1,10 @@
+# @package _global_
+# Manuscrit Elsevier, tableau 2, E4.
+
+defaults:
+  - base
+  - _self_
+
+experiment: E4
+
+data_dir: ${multimesh_path}

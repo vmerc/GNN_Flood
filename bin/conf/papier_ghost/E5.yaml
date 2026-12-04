@@ -1,0 +1,13 @@
+# @package _global_
+# Manuscrit Elsevier, tableau 2, E5.
+
+defaults:
+  - base
+  - _self_
+
+experiment: E5
+
+data_dir: ${multimesh_path}
+
+use_q_feature: true
+num_input_features: 10
