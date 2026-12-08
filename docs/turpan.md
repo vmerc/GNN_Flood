@@ -13,7 +13,7 @@ git config --local turpan.runRoot /work/PROJET/UTILISATEUR/gnn-runs
 
 ## Soumission et logs
 
-Commite le code et le job à tester. Pour la préparation du dataset et les commandes de la campagne Têt, suis [le guide des expériences E1–E6](tet-ghost.md).
+Commite le code et le job à tester. Pour la préparation du dataset et les commandes de la campagne Têt, suis [le guide des expériences E1–E9](tet-ghost.md).
 
 ```bash
 bash bin/turpan.sh submit CHEMIN_DU_JOB [ARGUMENTS...]

@@ -1,4 +1,5 @@
 # @package _global_
+# E7, phase à un pas : E5 avec Q(t+Δt) en plus de Q(t) sur le ghost node.
 
 defaults:
   - E5

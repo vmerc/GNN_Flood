@@ -23,14 +23,14 @@ image=/work/conteneurs/calmip/build_container/physicsnemo.sif
 pyg_env=/work/m24046/m24046mrcr/gnn_flood_env
 
 if [ "$#" -lt 1 ]; then
-  echo "Usage: sbatch eval_tet_ghost.sh CONFIG [EPOCH] [--one-step | --diagnostic-against CONFIG]" >&2
+  echo "Usage: sbatch eval_tet_ghost.sh CONFIG [EPOCH] [--one-step | --diagnostic-against CONFIG] [clé=valeur ...]" >&2
   exit 1
 fi
 
 git_commit=${TURPAN_COMMIT:-$(git -C "$bin_dir/.." rev-parse --short HEAD)}
 echo "Commit: $git_commit"
 echo "Entrypoint: bin/eval_tet_ghost.py"
-echo "Configuration: $1"
+echo "Arguments: $*"
 
 srun apptainer exec --bind /tmpdir,/work --env PYTHONUSERBASE="$pyg_env" --pwd "$bin_dir" --nv "$image" \
     python -u eval_tet_ghost.py "$@"

@@ -1,7 +1,0 @@
-# @package _global_
-
-defaults:
-  - E8
-  - _self_
-
-seed: 1

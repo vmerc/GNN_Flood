@@ -7,4 +7,4 @@ defaults:
 
 experiment: E4
 
-data_dir: ${multimesh_path}
+graph_path: ${multimesh_path}

@@ -1,5 +1,5 @@
 # @package _global_
-# Manuscrit Elsevier, tableau 2, E3.
+# Manuscrit Elsevier, tableau 2, E3 : pushforward depuis E2 à l'époque 600.
 
 defaults:
   - base
@@ -15,7 +15,5 @@ overlap: 3
 pf_warmup_epochs: 150
 pf_start_epoch: 601
 
-train_from_scratch: false
 init_ckpt_path: ${campaign_dir}/E2/Seed${seed}
 init_epoch: 600
-resume_training: true

@@ -1,4 +1,5 @@
 # @package _global_
+# E8, phase à un pas : E7 avec le débit moyen du pas réparti sur la section par les longueurs P1.
 
 defaults:
   - E7_one_step

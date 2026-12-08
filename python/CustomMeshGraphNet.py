@@ -13,440 +13,92 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
+#
+# Fichier modifié à partir du MeshGraphNet de PhysicsNeMo : encodeurs distincts pour les nœuds
+# physiques et les ghost nodes, processeur réduit à l'alternance des blocs d'arêtes et de nœuds.
+"""MeshGraphNet avec ghost nodes, construit avec les couches de PhysicsNeMo."""
 import os
 
-import torch
-import torch.nn as nn
-from torch import Tensor
-
-from dataclasses import dataclass
-from itertools import chain
-from typing import Callable, List, Tuple, Union
+from torch import nn
 
 # PhysicsNeMo prend la LayerNorm de Transformer Engine dès que CUDA est disponible.
 # Celle de PyTorch garde les clés des poids entraînés avec Modulus.
 os.environ["PHYSICSNEMO_FORCE_TE"] = "false"
 
-import physicsnemo  # noqa: F401 for docs
-from physicsnemo.models.gnn_layers.mesh_edge_block import MeshEdgeBlock
-from physicsnemo.models.gnn_layers.mesh_graph_mlp import MeshGraphMLP
-from physicsnemo.models.gnn_layers.mesh_node_block import MeshNodeBlock
-from physicsnemo.models.gnn_layers.utils import GraphType, set_checkpoint_fn
-from physicsnemo.models.layers import get_activation
-from physicsnemo.models.meta import ModelMetaData
-from physicsnemo.models.module import Module
-
-
-@dataclass
-class MetaData(ModelMetaData):
-    name: str = "MeshGraphNet"
-    # Optimization, no JIT as the graph object causes trouble
-    jit: bool = False
-    cuda_graphs: bool = False
-    amp_cpu: bool = False
-    amp_gpu: bool = True
-    torch_fx: bool = False
-    # Inference
-    onnx: bool = False
-    # Physics informed
-    func_torch: bool = True
-    auto_grad: bool = True
-
-
-class MeshGraphNet(Module):
-    """MeshGraphNet network architecture
-
-    Parameters
-    ----------
-    input_dim_nodes : int
-        Number of node features
-    input_dim_edges : int
-        Number of edge features
-    output_dim : int
-        Number of outputs
-    processor_size : int, optional
-        Number of message passing blocks, by default 15
-    mlp_activation_fn : Union[str, List[str]], optional
-        Activation function to use, by default 'relu'
-    num_layers_node_processor : int, optional
-        Number of MLP layers for processing nodes in each message passing block, by default 2
-    num_layers_edge_processor : int, optional
-        Number of MLP layers for processing edge features in each message passing block, by default 2
-    hidden_dim_processor : int, optional
-        Hidden layer size for the message passing blocks, by default 128
-    hidden_dim_node_encoder : int, optional
-        Hidden layer size for the node feature encoder, by default 128
-    num_layers_node_encoder : Union[int, None], optional
-        Number of MLP layers for the node feature encoder, by default 2.
-        If None is provided, the MLP will collapse to a Identity function, i.e. no node encoder
-    hidden_dim_edge_encoder : int, optional
-        Hidden layer size for the edge feature encoder, by default 128
-    num_layers_edge_encoder : Union[int, None], optional
-        Number of MLP layers for the edge feature encoder, by default 2.
-        If None is provided, the MLP will collapse to a Identity function, i.e. no edge encoder
-    hidden_dim_node_decoder : int, optional
-        Hidden layer size for the node feature decoder, by default 128
-    num_layers_node_decoder : Union[int, None], optional
-        Number of MLP layers for the node feature decoder, by default 2.
-        If None is provided, the MLP will collapse to a Identity function, i.e. no decoder
-    aggregation: str, optional
-        Message aggregation type, by default "sum"
-    do_conat_trick: : bool, default=False
-        Whether to replace concat+MLP with MLP+idx+sum
-    num_processor_checkpoint_segments: int, optional
-        Number of processor segments for gradient checkpointing, by default 0 (checkpointing disabled)
-
-    Example
-    -------
-    >>> model = MeshGraphNet(
-    ...         input_dim_nodes=4,
-    ...         input_dim_edges=3,
-    ...         output_dim=2,
-    ...     )
-    >>> graph = torch_geometric.data.Data(edge_index=torch.randint(10, (2, 5)), num_nodes=10)
-    >>> node_features = torch.randn(10, 4)
-    >>> edge_features = torch.randn(5, 3)
-    >>> output = model(node_features, edge_features, graph)
-    >>> output.size()
-    torch.Size([10, 2])
-
-    Note
-    ----
-    Reference: Pfaff, Tobias, et al. "Learning mesh-based simulation with graph networks."
-    arXiv preprint arXiv:2010.03409 (2020).
-    """
-
-    def __init__(
-        self,
-        input_dim_nodes: int,
-        input_dim_edges: int,
-        output_dim: int,
-        processor_size: int = 15,
-        mlp_activation_fn: Union[str, List[str]] = "selu",
-        num_layers_node_processor: int = 2,
-        num_layers_edge_processor: int = 2,
-        hidden_dim_processor: int = 128,
-        hidden_dim_node_encoder: int = 128,
-        num_layers_node_encoder: Union[int, None] = 2,
-        hidden_dim_edge_encoder: int = 128,
-        num_layers_edge_encoder: Union[int, None] = 2,
-        hidden_dim_node_decoder: int = 128,
-        num_layers_node_decoder: Union[int, None] = 2,
-        aggregation: str = "sum",
-        do_concat_trick: bool = False,
-        num_processor_checkpoint_segments: int = 0,
-    ):
-        super().__init__(meta=MetaData())
-
-        activation_fn = get_activation(mlp_activation_fn)
-
-        self.edge_encoder = MeshGraphMLP(
-            input_dim_edges,
-            output_dim=hidden_dim_processor,
-            hidden_dim=hidden_dim_edge_encoder,
-            hidden_layers=num_layers_edge_encoder,
-            activation_fn=activation_fn,
-            norm_type="LayerNorm",
-            recompute_activation=False,
-        )
-
-        self.node_encoder = MeshGraphMLP(
-            input_dim_nodes,
-            output_dim=hidden_dim_processor,
-            hidden_dim=hidden_dim_node_encoder,
-            hidden_layers=num_layers_node_encoder,
-            activation_fn=activation_fn,
-            norm_type="LayerNorm",
-            recompute_activation=False,
-        )
-
-        self.node_decoder = MeshGraphMLP(
-            hidden_dim_processor,
-            output_dim=output_dim,
-            hidden_dim=hidden_dim_node_decoder,
-            hidden_layers=num_layers_node_decoder,
-            activation_fn=activation_fn,
-            norm_type=None,
-            recompute_activation=False,
-        )
-        self.processor = MeshGraphNetProcessor(
-            processor_size=processor_size,
-            input_dim_node=hidden_dim_processor,
-            input_dim_edge=hidden_dim_processor,
-            num_layers_node=num_layers_node_processor,
-            num_layers_edge=num_layers_edge_processor,
-            aggregation=aggregation,
-            norm_type="LayerNorm",
-            activation_fn=activation_fn,
-            do_concat_trick=do_concat_trick,
-            num_processor_checkpoint_segments=num_processor_checkpoint_segments,
-        )
-
-    def forward(
-        self,
-        node_features: Tensor,
-        edge_features: Tensor,
-        graph: GraphType,
-    ) -> Tensor:
-        edge_features = self.edge_encoder(edge_features)
-        node_features = self.node_encoder(node_features)
-        x = self.processor(node_features, edge_features, graph)
-        x = self.node_decoder(x)
-        return x
-
-
-class MeshGraphNetWithSourceNodes(Module):
-    """MeshGraphNet variant with separate encoders for physical and source nodes."""
-
-    def __init__(
-        self,
-        input_dim_nodes_phys: int,
-        input_dim_nodes_src: int,
-        input_dim_edges: int,
-        output_dim: int,
-        processor_size: int = 15,
-        mlp_activation_fn: Union[str, List[str]] = "selu",
-        num_layers_node_processor: int = 2,
-        num_layers_edge_processor: int = 2,
-        hidden_dim_processor: int = 128,
-        hidden_dim_node_encoder: int = 128,
-        num_layers_node_encoder: Union[int, None] = 2,
-        hidden_dim_edge_encoder: int = 128,
-        num_layers_edge_encoder: Union[int, None] = 2,
-        hidden_dim_node_decoder: int = 128,
-        num_layers_node_decoder: Union[int, None] = 2,
-        aggregation: str = "sum",
-        do_concat_trick: bool = False,
-        num_processor_checkpoint_segments: int = 0,
-    ):
-        super().__init__(meta=MetaData())
-
-        activation_fn = get_activation(mlp_activation_fn)
-        self.hidden_dim_processor = hidden_dim_processor
-
-        self.edge_encoder = MeshGraphMLP(
-            input_dim_edges,
-            output_dim=hidden_dim_processor,
-            hidden_dim=hidden_dim_edge_encoder,
-            hidden_layers=num_layers_edge_encoder,
-            activation_fn=activation_fn,
-            norm_type="LayerNorm",
-            recompute_activation=False,
-        )
-
-        self.physical_node_encoder = MeshGraphMLP(
-            input_dim_nodes_phys,
-            output_dim=hidden_dim_processor,
-            hidden_dim=hidden_dim_node_encoder,
-            hidden_layers=num_layers_node_encoder,
-            activation_fn=activation_fn,
-            norm_type="LayerNorm",
-            recompute_activation=False,
-        )
-
-        self.source_node_encoder = MeshGraphMLP(
-            input_dim_nodes_src,
-            output_dim=hidden_dim_processor,
-            hidden_dim=hidden_dim_node_encoder,
-            hidden_layers=num_layers_node_encoder,
-            activation_fn=activation_fn,
-            norm_type="LayerNorm",
-            recompute_activation=False,
-        )
-
-        self.node_decoder = MeshGraphMLP(
-            hidden_dim_processor,
-            output_dim=output_dim,
-            hidden_dim=hidden_dim_node_decoder,
-            hidden_layers=num_layers_node_decoder,
-            activation_fn=activation_fn,
-            norm_type=None,
-            recompute_activation=False,
-        )
-
-        self.processor = MeshGraphNetProcessor(
-            processor_size=processor_size,
-            input_dim_node=hidden_dim_processor,
-            input_dim_edge=hidden_dim_processor,
-            num_layers_node=num_layers_node_processor,
-            num_layers_edge=num_layers_edge_processor,
-            aggregation=aggregation,
-            norm_type="LayerNorm",
-            activation_fn=activation_fn,
-            do_concat_trick=do_concat_trick,
-            num_processor_checkpoint_segments=num_processor_checkpoint_segments,
-        )
-
-    def forward(
-        self,
-        graph: GraphType,
-        x_phys: Tensor,
-        x_src: Tensor,
-        edge_features: Tensor,
-    ) -> Tensor:
-        is_physical = graph.is_physical.squeeze(-1).bool()
-        is_source = graph.is_source.squeeze(-1).bool()
-
-        if int(is_physical.sum().item()) != x_phys.shape[0]:
-            raise ValueError(
-                f"Physical node mismatch: graph has {int(is_physical.sum().item())} "
-                f"physical nodes but x_phys has {x_phys.shape[0]} rows."
-            )
-        if int(is_source.sum().item()) != x_src.shape[0]:
-            raise ValueError(
-                f"Source node mismatch: graph has {int(is_source.sum().item())} "
-                f"source nodes but x_src has {x_src.shape[0]} rows."
-            )
-
-        edge_latent = self.edge_encoder(edge_features)
-        h_phys = self.physical_node_encoder(x_phys)
-        h_src = self.source_node_encoder(x_src)
-
-        node_latent = torch.zeros(
-            (graph.num_nodes, self.hidden_dim_processor),
-            device=x_phys.device,
-            dtype=h_phys.dtype,
-        )
-        node_latent[is_physical] = h_phys
-        node_latent[is_source] = h_src
-
-        node_latent = self.processor(node_latent, edge_latent, graph)
-        return self.node_decoder(node_latent[is_physical])
+from physicsnemo.models.gnn_layers.mesh_edge_block import MeshEdgeBlock  # noqa: E402
+from physicsnemo.models.gnn_layers.mesh_graph_mlp import MeshGraphMLP  # noqa: E402
+from physicsnemo.models.gnn_layers.mesh_node_block import MeshNodeBlock  # noqa: E402
+from physicsnemo.models.meta import ModelMetaData  # noqa: E402
+from physicsnemo.models.module import Module  # noqa: E402
 
 
 class MeshGraphNetProcessor(nn.Module):
-    """MeshGraphNet processor block"""
+    """Passage de messages : chaque couche met à jour les arêtes, puis les nœuds."""
+
+    def __init__(self, processor_size, hidden_dim, activation_fn, do_concat_trick):
+        super().__init__()
+        block = dict(
+            input_dim_nodes=hidden_dim, input_dim_edges=hidden_dim, output_dim=hidden_dim, hidden_dim=hidden_dim,
+            hidden_layers=2, activation_fn=activation_fn, norm_type="LayerNorm", recompute_activation=False,
+        )
+        # Tous les blocs d'arêtes sont créés avant les blocs de nœuds : cet ordre fixe le tirage des
+        # poids initiaux pour une graine donnée.
+        edge_blocks = [MeshEdgeBlock(do_concat_trick=do_concat_trick, **block) for _ in range(processor_size)]
+        node_blocks = [MeshNodeBlock(aggregation="sum", **block) for _ in range(processor_size)]
+        self.processor_layers = nn.ModuleList(
+            layer for blocks in zip(edge_blocks, node_blocks) for layer in blocks
+        )
+
+    def forward(self, node_features, edge_features, graph):
+        for layer in self.processor_layers:
+            edge_features, node_features = layer(edge_features, node_features, graph)
+        return node_features
+
+
+class MeshGraphNetWithSourceNodes(Module):
+    """MeshGraphNet dont les nœuds physiques et les ghost nodes ont chacun leur encodeur.
+
+    Les deux encodeurs amènent leurs entrées dans le même espace latent. Le processeur échange ensuite
+    les messages sur tout le graphe, et le décodeur prédit les incréments des seuls nœuds physiques.
+    """
 
     def __init__(
-        self,
-        processor_size: int = 15,
-        input_dim_node: int = 128,
-        input_dim_edge: int = 128,
-        num_layers_node: int = 2,
-        num_layers_edge: int = 2,
-        aggregation: str = "sum",
-        norm_type: str = "LayerNorm",
-        activation_fn: nn.Module = nn.PReLU(),
-        do_concat_trick: bool = False,
-        num_processor_checkpoint_segments: int = 0,
+        self, input_dim_nodes_phys, input_dim_nodes_src, input_dim_edges, output_dim,
+        processor_size, hidden_dim, do_concat_trick,
     ):
-        super().__init__()
-        self.processor_size = processor_size
-        self.num_processor_checkpoint_segments = num_processor_checkpoint_segments
+        # Le nom fixe celui des fichiers de poids : MeshGraphNet.0.<époque>.mdlus.
+        super().__init__(meta=ModelMetaData(name="MeshGraphNet"))
+        activation_fn = nn.SELU()
 
-        edge_block_invars = (
-            input_dim_node,
-            input_dim_edge,
-            input_dim_edge,
-            input_dim_edge,
-            num_layers_edge,
-            activation_fn,
-            norm_type,
-            do_concat_trick,
-            False,
-        )
-        node_block_invars = (
-            aggregation,
-            input_dim_node,
-            input_dim_edge,
-            input_dim_edge,
-            input_dim_edge,
-            num_layers_node,
-            activation_fn,
-            norm_type,
-            False,
-        )
-
-        edge_blocks = [
-            MeshEdgeBlock(*edge_block_invars) for _ in range(self.processor_size)
-        ]
-        node_blocks = [
-            MeshNodeBlock(*node_block_invars) for _ in range(self.processor_size)
-        ]
-        layers = list(chain(*zip(edge_blocks, node_blocks)))
-
-        self.processor_layers = nn.ModuleList(layers)
-        self.num_processor_layers = len(self.processor_layers)
-        self.set_checkpoint_segments(self.num_processor_checkpoint_segments)
-
-    def set_checkpoint_segments(self, checkpoint_segments: int):
-        """
-        Set the number of checkpoint segments
-
-        Parameters
-        ----------
-        checkpoint_segments : int
-            number of checkpoint segments
-
-        Raises
-        ------
-        ValueError
-            if the number of processor layers is not a multiple of the number of
-            checkpoint segments
-        """
-        if checkpoint_segments > 0:
-            if self.num_processor_layers % checkpoint_segments != 0:
-                raise ValueError(
-                    "Processor layers must be a multiple of checkpoint_segments"
-                )
-            segment_size = self.num_processor_layers // checkpoint_segments
-            self.checkpoint_segments = []
-            for i in range(0, self.num_processor_layers, segment_size):
-                self.checkpoint_segments.append((i, i + segment_size))
-            self.checkpoint_fn = set_checkpoint_fn(True)
-        else:
-            self.checkpoint_fn = set_checkpoint_fn(False)
-            self.checkpoint_segments = [(0, self.num_processor_layers)]
-
-    def run_function(
-        self, segment_start: int, segment_end: int
-    ) -> Callable[[Tensor, Tensor, GraphType], Tuple[Tensor, Tensor]]:
-        """Custom forward for gradient checkpointing
-
-        Parameters
-        ----------
-        segment_start : int
-            Layer index as start of the segment
-        segment_end : int
-            Layer index as end of the segment
-
-        Returns
-        -------
-        Callable
-            Custom forward function
-        """
-        segment = self.processor_layers[segment_start:segment_end]
-
-        def custom_forward(
-            node_features: Tensor,
-            edge_features: Tensor,
-            graph: GraphType,
-        ) -> Tuple[Tensor, Tensor]:
-            """Custom forward function"""
-            for module in segment:
-                edge_features, node_features = module(
-                    edge_features, node_features, graph
-                )
-            return edge_features, node_features
-
-        return custom_forward
-
-    @torch.jit.unused
-    def forward(
-        self,
-        node_features: Tensor,
-        edge_features: Tensor,
-        graph: GraphType,
-    ) -> Tensor:
-        for segment_start, segment_end in self.checkpoint_segments:
-            edge_features, node_features = self.checkpoint_fn(
-                self.run_function(segment_start, segment_end),
-                node_features,
-                edge_features,
-                graph,
-                use_reentrant=False,
-                preserve_rng_state=False,
+        def mlp(input_dim, output_dim, norm_type="LayerNorm"):
+            return MeshGraphMLP(
+                input_dim, output_dim=output_dim, hidden_dim=hidden_dim, hidden_layers=2,
+                activation_fn=activation_fn, norm_type=norm_type, recompute_activation=False,
             )
 
-        return node_features
+        self.edge_encoder = mlp(input_dim_edges, hidden_dim)
+        self.physical_node_encoder = mlp(input_dim_nodes_phys, hidden_dim)
+        self.source_node_encoder = mlp(input_dim_nodes_src, hidden_dim)
+        self.node_decoder = mlp(hidden_dim, output_dim, norm_type=None)
+        self.processor = MeshGraphNetProcessor(processor_size, hidden_dim, activation_fn, do_concat_trick)
+
+    def forward(self, graph, x_phys, x_src, edge_features):
+        latent_phys = self.physical_node_encoder(x_phys)
+        node_latent = latent_phys.new_zeros(graph.num_nodes, latent_phys.shape[1])
+        node_latent[~graph.is_source] = latent_phys
+        node_latent[graph.is_source] = self.source_node_encoder(x_src)
+        node_latent = self.processor(node_latent, self.edge_encoder(edge_features), graph)
+        return self.node_decoder(node_latent[~graph.is_source])
+
+
+def build_model(cfg):
+    """Modèle décrit par un YAML de bin/conf."""
+    return MeshGraphNetWithSourceNodes(
+        input_dim_nodes_phys=cfg.num_input_features,
+        input_dim_nodes_src=cfg.num_input_features_source,
+        input_dim_edges=cfg.num_edge_features,
+        output_dim=cfg.num_output_features,
+        processor_size=cfg.mp_layers,
+        hidden_dim=cfg.hidden_dim,
+        do_concat_trick=cfg.do_concat_trick,
+    )

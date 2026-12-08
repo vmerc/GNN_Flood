@@ -1,4 +1,5 @@
 # @package _global_
+# E8_point, phase à un pas : témoin d'E8, toute la section sur le nœud 12770.
 
 defaults:
   - E8_one_step

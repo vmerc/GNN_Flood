@@ -1,6 +1,9 @@
-#!/usr/bin/env python3
-from __future__ import annotations
+"""Tailles et longueurs d'arête des graphes de la Têt : tableau 1 et figure 2 du manuscrit.
 
+    python analyze_tet_ghost_graphs.py
+
+Les chemins viennent de conf/papier_ghost/base.yaml.
+"""
 import csv
 import sys
 from contextlib import closing
@@ -10,30 +13,22 @@ import numpy as np
 import torch
 from omegaconf import OmegaConf
 
-
 BIN_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BIN_DIR.parent))
 
-from prepare_x8_short_ghost_dataset import find_single_file  # noqa: E402
-from python.create_dgl_dataset import get_mesh_graph  # noqa: E402
+from python.mesh_graph import find_one, mesh_graph  # noqa: E402
 from python.python_code.data_manip.extraction.telemac_file import TelemacFile  # noqa: E402
 
 
-EXPECTED_SIZES = {
-    "original": (412_844, 2_464_330),
-    "x8": (16_222, 96_984),
-    "x8_multimesh": (16_222, 130_601),
-}
+def summarize(name, graph):
+    """Taille du graphe et rayon parcouru en 10 passages de messages, par nœud.
 
-
-def summarize(name, graph, lengths):
+    Ce rayon vaut 10 fois la longueur moyenne des arêtes sortantes du nœud.
+    """
     sources = graph["edge_index"][0].numpy()
+    lengths = graph["edge_attr"][:, 2].numpy()
     degree = np.bincount(sources, minlength=graph["num_nodes"])
-    if np.any(degree == 0):
-        raise ValueError(f"{name}: nœud sans arête sortante.")
-    mean_outgoing = np.bincount(
-        sources, weights=lengths, minlength=graph["num_nodes"]
-    ) / degree
+    mean_outgoing = np.bincount(sources, weights=lengths, minlength=graph["num_nodes"]) / degree
     r10 = 10 * mean_outgoing
     return {
         "graph": name,
@@ -46,52 +41,30 @@ def summarize(name, graph, lengths):
     }
 
 
-def main() -> None:
+def main():
     cfg = OmegaConf.load(BIN_DIR / "conf" / "papier_ghost" / "base.yaml")
+    with closing(TelemacFile(str(find_one(Path(cfg.fine_res_dir), "*.slf", "*.geo")))) as fine_mesh:
+        graphs = {"original": mesh_graph(fine_mesh.tri)}
+    graphs["x8"] = torch.load(cfg.graph_path, weights_only=True)
+    graphs["x8_multimesh"] = torch.load(cfg.multimesh_path, weights_only=True)
+
     output_dir = Path(cfg.article_results_dir) / "graph"
-
-    fine_res_dir = Path(cfg.fine_res_dir)
-    fine_mesh_path = find_single_file(fine_res_dir, ["*.slf", "*.geo"], "fine mesh")
-    with closing(TelemacFile(str(fine_mesh_path))) as fine_mesh:
-        original_graph = get_mesh_graph(fine_mesh.tri)
-
-    x8_graph = torch.load(cfg.data_dir, weights_only=True)
-    multimesh_graph = torch.load(cfg.multimesh_path, weights_only=True)
-    graphs = {
-        name: (graph, graph["edge_attr"][:, 2].numpy())
-        for name, graph in (
-            ("original", original_graph),
-            ("x8", x8_graph),
-            ("x8_multimesh", multimesh_graph),
-        )
-    }
-    rows = [summarize(name, graph, lengths) for name, (graph, lengths) in graphs.items()]
-    for row in rows:
-        size = (row["nodes"], row["directed_edges"])
-        if size != EXPECTED_SIZES[row["graph"]]:
-            raise ValueError(
-                f"{row['graph']}: taille {size}, attendu {EXPECTED_SIZES[row['graph']]}."
-            )
-    unique_lengths = {
-        name: np.unique(lengths) for name, (_, lengths) in graphs.items()
-    }
-
-    output_dir.mkdir(parents=True)
-    with (output_dir / "graph_summary_table1.csv").open("w", newline="") as handle:
+    output_dir.mkdir(parents=True)  # un résultat existant n'est jamais remplacé
+    rows = [summarize(name, graph) for name, graph in graphs.items()]
+    with open(output_dir / "graph_summary_table1.csv", "w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
     np.savez_compressed(
         output_dir / "edge_lengths_figure2.npz",
-        **unique_lengths,
+        **{name: np.unique(graph["edge_attr"][:, 2].numpy()) for name, graph in graphs.items()},
     )
 
     for row in rows:
         print(
-            f"{row['graph']}: nodes={row['nodes']}, "
-            f"edges={row['directed_edges']}, mean_edge={row['mean_edge_m']:.3f} m, "
-            f"r10 median/mean/max={row['r10_median_m']:.3f}/"
-            f"{row['r10_mean_m']:.3f}/{row['r10_max_m']:.3f} m"
+            f"{row['graph']} : {row['nodes']} nœuds, {row['directed_edges']} arêtes dirigées, arête moyenne "
+            f"{row['mean_edge_m']:.3f} m, r10 médian/moyen/max "
+            f"{row['r10_median_m']:.3f}/{row['r10_mean_m']:.3f}/{row['r10_max_m']:.3f} m"
         )
     print(f"Résultats : {output_dir}")
 

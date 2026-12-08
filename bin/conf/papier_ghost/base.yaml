@@ -3,100 +3,76 @@
 campaign_dir: /work/m24046/m24046mrcr/paper_ghost_pyg
 graph_dir: ${campaign_dir}/graphs_fond  # graphs/ : graphes de parité, cote du fond nulle comme DGL.
 article_results_dir: ${campaign_dir}/article_results
-dataset_dir: /work/m24046/m24046mrcr/dataset_Tet_short_ghost
-short_data_dir: ${dataset_dir}/x8_short
+dataset_dir: /work/m24046/m24046mrcr/dataset_Tet_short_ghost  # trajectoires ×8 : x8_short et x8_full
 hydro_data_dir: /work/m24046/m24046mrcr/dataset_x8_avec_ts/hydrogrammes
-fine_res_dir: /work/m24046/m24046mrcr/results_data_30min
-coarse_mesh_path: ${dataset_dir}/x8_full/Mesh8_corrige.slf
+fine_res_dir: /work/m24046/m24046mrcr/results_data_30min  # maillage fin, conditions aux limites et résultats TELEMAC
 x8_mesh_path: /work/m24046/m24046mrcr/results_data_30min_35_70_maillagex8/Mesh8_corrige.slf
 x16_mesh_path: /work/m24046/m24046mrcr/results_data_30min_35_70_maillagex16/Mesh16_corrige.slf
 x32_mesh_path: /work/m24046/m24046mrcr/results_data_30min_35_70_maillagex32/Mesh32.slf
 multimesh_path: ${graph_dir}/Multimesh_8_32.pt  # Arêtes des niveaux ×8, ×16 et ×32.
 
-data_dir: ${graph_dir}/Mesh8_base.pt
-inlet_node_lists: [[12770]]
-dynamic_dir:
-  - ${short_data_dir}/Group_3_peak_1400_Group_3_peak_1400_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_2_peak_2800_Group_2_peak_2800_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_4_peak_2600_Group_4_peak_2600_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_1_peak_3200_Group_1_peak_3200_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_2_peak_1400_Group_2_peak_1400_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_2_peak_2200_Group_2_peak_2200_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_4_peak_2800_Group_4_peak_2800_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_4_peak_3400_Group_4_peak_3400_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_3_peak_2400_Group_3_peak_2400_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_2_peak_2000_Group_2_peak_2000_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_1_peak_2800_Group_1_peak_2800_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_3_peak_2000_Group_3_peak_2000_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_3_peak_3600_Group_3_peak_3600_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_4_peak_1400_Group_4_peak_1400_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_3_peak_1200_Group_3_peak_1200_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_4_peak_3600_Group_4_peak_3600_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_1_peak_1600_Group_1_peak_1600_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_2_peak_2400_Group_2_peak_2400_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_4_peak_1800_Group_4_peak_1800_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_1_peak_1800_Group_1_peak_1800_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_3_peak_1000_Group_3_peak_1000_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_1_peak_3000_Group_1_peak_3000_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_4_peak_1000_Group_4_peak_1000_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_2_peak_2600_Group_2_peak_2600_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_3_peak_3000_Group_3_peak_3000_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_2_peak_3000_Group_2_peak_3000_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_1_peak_1000_Group_1_peak_1000_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_2_peak_3200_Group_2_peak_3200_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_4_peak_2200_Group_4_peak_2200_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_2_peak_1800_Group_2_peak_1800_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_3_peak_1600_Group_3_peak_1600_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_3_peak_2600_Group_3_peak_2600_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_2_peak_3400_Group_2_peak_3400_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_1_peak_3400_Group_1_peak_3400_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_3_peak_3200_Group_3_peak_3200_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_3_peak_1800_Group_3_peak_1800_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_4_peak_2400_Group_4_peak_2400_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_1_peak_3600_Group_1_peak_3600_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_4_peak_1600_Group_4_peak_1600_0_35-64_interpolated.pkl
-  - ${short_data_dir}/Group_4_peak_3200_Group_4_peak_3200_0_35-64_interpolated.pkl
-hydro_dir:
-  - ${hydro_data_dir}/generated_hydrographs_Group_3_peak_1400.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_2_peak_2800.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_4_peak_2600.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_1_peak_3200.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_2_peak_1400.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_2_peak_2200.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_4_peak_2800.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_4_peak_3400.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_3_peak_2400.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_2_peak_2000.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_1_peak_2800.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_3_peak_2000.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_3_peak_3600.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_4_peak_1400.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_3_peak_1200.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_4_peak_3600.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_1_peak_1600.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_2_peak_2400.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_4_peak_1800.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_1_peak_1800.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_3_peak_1000.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_1_peak_3000.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_4_peak_1000.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_2_peak_2600.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_3_peak_3000.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_2_peak_3000.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_1_peak_1000.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_2_peak_3200.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_4_peak_2200.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_2_peak_1800.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_3_peak_1600.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_3_peak_2600.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_2_peak_3400.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_1_peak_3400.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_3_peak_3200.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_3_peak_1800.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_4_peak_2400.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_1_peak_3600.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_4_peak_1600.liq
-  - ${hydro_data_dir}/generated_hydrographs_Group_4_peak_3200.liq
+graph_path: ${graph_dir}/Mesh8_base.pt
+inlet_node_lists: [[12770]]  # nœuds ×8 reliés au ghost node de chaque entrée de débit
+
+# Découpage historique : 40 crues d'entraînement, dans l'ordre de la campagne, et 16 crues de test.
+train_events:
+  - Group_3_peak_1400
+  - Group_2_peak_2800
+  - Group_4_peak_2600
+  - Group_1_peak_3200
+  - Group_2_peak_1400
+  - Group_2_peak_2200
+  - Group_4_peak_2800
+  - Group_4_peak_3400
+  - Group_3_peak_2400
+  - Group_2_peak_2000
+  - Group_1_peak_2800
+  - Group_3_peak_2000
+  - Group_3_peak_3600
+  - Group_4_peak_1400
+  - Group_3_peak_1200
+  - Group_4_peak_3600
+  - Group_1_peak_1600
+  - Group_2_peak_2400
+  - Group_4_peak_1800
+  - Group_1_peak_1800
+  - Group_3_peak_1000
+  - Group_1_peak_3000
+  - Group_4_peak_1000
+  - Group_2_peak_2600
+  - Group_3_peak_3000
+  - Group_2_peak_3000
+  - Group_1_peak_1000
+  - Group_2_peak_3200
+  - Group_4_peak_2200
+  - Group_2_peak_1800
+  - Group_3_peak_1600
+  - Group_3_peak_2600
+  - Group_2_peak_3400
+  - Group_1_peak_3400
+  - Group_3_peak_3200
+  - Group_3_peak_1800
+  - Group_4_peak_2400
+  - Group_1_peak_3600
+  - Group_4_peak_1600
+  - Group_4_peak_3200
+test_events:
+  - Group_1_peak_2600
+  - Group_2_peak_1000
+  - Group_2_peak_1200
+  - Group_2_peak_1600
+  - Group_4_peak_2000
+  - Group_1_peak_1200
+  - Group_1_peak_2400
+  - Group_3_peak_3400
+  - Group_1_peak_1400
+  - Group_1_peak_2000
+  - Group_1_peak_2200
+  - Group_2_peak_3600
+  - Group_3_peak_2200
+  - Group_3_peak_2800
+  - Group_4_peak_1200
+  - Group_4_peak_3000
 
 dt_seconds: 1800.0
 use_q_feature: false
@@ -104,21 +80,18 @@ num_input_features: 9
 num_input_features_source: 1
 num_output_features: 3
 num_edge_features: 3
+hidden_dim: 64
+mp_layers: 10
+do_concat_trick: true
 
 sequence_length: 1
 overlap: 0
 epochs: 901  # Borne exclusive de la boucle, dernière époque 900.
 batch_size: 1
-mp_layers: 10
 lr: 0.0005
 lr_decay_rate: 0.999995
-use_apex: true
 amp: true
-jit: false
 num_dataloader_workers: 1
-do_concat_trick: true
-num_processor_checkpoint_segments: 0
 seed: 0
 
-train_from_scratch: true
 ckpt_path: ${campaign_dir}/${experiment}/Seed${seed}

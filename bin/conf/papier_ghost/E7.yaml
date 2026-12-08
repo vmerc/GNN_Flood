@@ -1,4 +1,5 @@
 # @package _global_
+# Phase de pushforward : se lance avec `resume`, dans le dossier de la phase à un pas.
 
 defaults:
   - E7_one_step
@@ -9,6 +10,4 @@ overlap: 3
 pf_warmup_epochs: 150
 pf_start_epoch: 601
 epochs: 901
-
-train_from_scratch: false
-init_epoch: 600
+init_epoch: 600  # dernière époque de la phase à un pas

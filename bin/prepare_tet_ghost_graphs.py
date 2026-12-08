@@ -1,485 +1,290 @@
-#!/usr/bin/env python3
-from __future__ import annotations
+"""Prépare les graphes de la Têt et la section où le débit entre dans le maillage ×8.
 
+    python prepare_tet_ghost_graphs.py                         graphe ×8 et multimaillage ×8–×16–×32
+    python prepare_tet_ghost_graphs.py --export-inlet-section  longueurs P1 de la section d'entrée (E8, E9)
+    python prepare_tet_ghost_graphs.py --inspect-inlet-flux    flux TELEMAC à travers la section (fractions d'E9)
+
+Les chemins viennent de conf/papier_ghost/base.yaml.
+"""
 import argparse
 import csv
-import filecmp
-import os
 import sys
 from contextlib import closing
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
+import yaml
 from omegaconf import OmegaConf
+from scipy.spatial import KDTree
 
+BIN_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(BIN_DIR.parent))
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = SCRIPT_DIR.parent
-sys.path.append(str(PROJECT_ROOT))
-
-from prepare_x8_short_ghost_dataset import (  # noqa: E402
-    X8_BASE_GRAPH_NAME,
-    boundary_edges,
-    build_interpolation_plan,
-    build_x8_base_dataset,
-    find_single_file,
+from python.mesh_graph import (  # noqa: E402
+    PRESCRIBED_Q, boundary_edges, find_one, interpolate, interpolation_plan, mesh_graph, multimesh_graph,
+    node_positions, node_types, result_path,
 )
-from python.create_dgl_dataset import (  # noqa: E402
-    add_mesh_info,
-    create_multimesh,
-    integrate_liq_step,
-    load_liq_q_series,
-    validate_liq_for_integration,
-)
-from python.ghost_nodes import PRESCRIBED_Q_BC, read_conlim_rows  # noqa: E402
 from python.python_code.data_manip.extraction.telemac_file import TelemacFile  # noqa: E402
+from python.telemac_dataset import load_hydrograph  # noqa: E402
+
+SAMPLE_EVENT = "Group_1_peak_1000"  # ce résultat fin est lu avec le fichier de conditions aux limites
+INLET_MIDPOINTS = (np.arange(32) + 0.5) / 32  # milieux des 32 parts d'une arête fine de la section
+FLUX_EVENTS = [(group, peak) for group in range(1, 5) for peak in (1800, 3200)]  # groupe et débit de pointe
 
 
-EXPECTED_NODES = 16_222
-EXPECTED_BASE_EDGES = 96_984
-EXPECTED_MULTIMESH_EDGES = 130_601
-EXPECTED_SELF_LOOPS = 39
-INLET_MIDPOINTS = (np.arange(32) + 0.5) / 32
+def open_fine_result(cfg):
+    """Résultat fin d'une crue, ouvert avec les conditions aux limites du maillage fin."""
+    fine_dir = Path(cfg.fine_res_dir)
+    boundary_file = find_one(fine_dir, "cli", "*.cli")
+    return closing(TelemacFile(str(result_path(fine_dir, SAMPLE_EVENT)), bnd_file=str(boundary_file)))
 
 
-def check_graphs(base_graph, multimesh) -> None:
-    base_edges = base_graph["edge_index"].shape[1]
-    multimesh_edges = multimesh["edge_index"].shape[1]
-    if base_graph["num_nodes"] != EXPECTED_NODES or base_edges != EXPECTED_BASE_EDGES:
-        raise ValueError(
-            f"Unexpected x8 graph size: {base_graph['num_nodes']} nodes, "
-            f"{base_edges} edges"
-        )
-    if multimesh["num_nodes"] != EXPECTED_NODES or multimesh_edges != EXPECTED_MULTIMESH_EDGES:
-        raise ValueError(
-            f"Unexpected multimesh size: {multimesh['num_nodes']} nodes, "
-            f"{multimesh_edges} edges"
-        )
+def build_graphs(cfg):
+    """Écrit le graphe ×8 et le multimaillage, avec les attributs statiques des nœuds ×8.
 
-    torch.testing.assert_close(multimesh["static"], base_graph["static"])
-    bottom = base_graph["static"][:, 5]
-    if bottom.min() == bottom.max():
-        raise ValueError("Cote du fond constante sur le graphe ×8 : vérifier FOND dans le maillage fin.")
+    Le maillage ×8 ne porte ni types de bord, ni frottement, ni fond. Le type d'un nœud de bord ×8 est
+    celui du nœud de bord fin le plus proche. Le Strickler et la cote du fond sont interpolés du
+    maillage fin, avec la valeur du nœud fin le plus proche hors de son enveloppe.
+    """
+    graph_dir = Path(cfg.graph_dir)
+    graph_dir.mkdir(parents=True)  # des graphes existants ne sont jamais remplacés
+    with (
+        closing(TelemacFile(str(find_one(Path(cfg.fine_res_dir), "*.slf", "*.geo")))) as fine_mesh,
+        open_fine_result(cfg) as fine_result,
+        closing(TelemacFile(cfg.x8_mesh_path)) as x8_mesh,
+        closing(TelemacFile(cfg.x16_mesh_path)) as x16_mesh,
+        closing(TelemacFile(cfg.x32_mesh_path)) as x32_mesh,
+    ):
+        fine_xy, x8_xy = node_positions(fine_mesh), node_positions(x8_mesh)
 
-    src, dst = multimesh["edge_index"]
-    self_loops = int(torch.count_nonzero(src == dst).item())
-    if self_loops != EXPECTED_SELF_LOOPS:
-        raise ValueError(
-            f"Unexpected multimesh self-loop count: {self_loops} != {EXPECTED_SELF_LOOPS}"
-        )
-    print(
-        f"Validated regenerated topology: nodes={multimesh['num_nodes']}, "
-        f"directed_edges={multimesh_edges}, self_loops={self_loops}"
-    )
+        fine_types = node_types(fine_result)
+        fine_boundary = fine_types[:, 0] == 0
+        x8_boundary = np.unique(boundary_edges(x8_mesh.tri.triangles))
+        _, nearest = KDTree(node_positions(fine_result)[fine_boundary]).query(x8_xy[x8_boundary])
+        types = np.zeros((len(x8_xy), 4), dtype=np.float32)
+        types[:, 0] = 1
+        types[x8_boundary] = fine_types[fine_boundary][nearest]
+        counts = types.sum(axis=0).astype(int)
+        print("Nœuds ×8 par type (courant, hauteur prescrite, débit prescrit, paroi) :", counts)
+        print("Nœuds ×8 à débit prescrit, pour inlet_node_lists :", np.flatnonzero(types[:, PRESCRIBED_Q]))
 
-
-def find_fine_boundary_files(source_case_dir: Path) -> tuple[Path, Path]:
-    """Retrouve le .cli et le résultat fin qui partage sa numérotation."""
-    cli_path = find_single_file(
-        source_case_dir, ["*.cli", "*.conlim", "cli", "conlim"], "boundary file"
-    )
-    first_result_path = find_single_file(
-        source_case_dir,
-        ["Group_1_peak_1000.res", "Group_1_peak_1000_Group_1_peak_1000.res"],
-        "sample result",
-    )
-    return cli_path, first_result_path
-
-
-def fine_inlet_nodes(edges, boundary_types) -> tuple[list[int], list[int]]:
-    """Ordonne les nœuds de l'entrée et repère le voisin extérieur à chaque bout."""
-    boundary_nodes = {node for edge in edges for node in edge}
-    if boundary_nodes != boundary_types.keys():
-        raise ValueError("Les nœuds de bord du .cli et de la triangulation fine diffèrent.")
-
-    neighbors = {node: [] for node, code in boundary_types.items() if code == PRESCRIBED_Q_BC}
-    for a, b in edges:
-        if a in neighbors:
-            neighbors[a].append(b)
-        if b in neighbors:
-            neighbors[b].append(a)
-
-    # Les vrais voisins de bord permettent de suivre l'ouverture même si la liste .cli boucle.
-    if any(len(adjacent) != 2 for adjacent in neighbors.values()):
-        raise ValueError("Un nœud de l'entrée fine doit avoir deux voisins sur le contour.")
-    inlet_neighbors = {
-        node: [other for other in adjacent if other in neighbors]
-        for node, adjacent in neighbors.items()
-    }
-    ends = [node for node, adjacent in inlet_neighbors.items() if len(adjacent) == 1]
-    if len(ends) != 2 or any(not adjacent for adjacent in inlet_neighbors.values()):
-        raise ValueError("La Têt doit avoir une ligne d'entrée fine à deux extrémités.")
-
-    ordered = [ends[0]]
-    previous = None
-    while ordered[-1] != ends[1]:
-        node = ordered[-1]
-        ordered.append(next(other for other in inlet_neighbors[node] if other != previous))
-        previous = node
-    if len(ordered) != len(neighbors):
-        raise ValueError("Les nœuds à débit prescrit ne forment pas une seule ouverture fine.")
-
-    outside = [next(other for other in neighbors[node] if other not in neighbors) for node in ends]
-    return ordered, outside
-
-
-def inspect_fine_inlet(source_case_dir: Path):
-    """Affiche la section fine et renvoie ses nœuds ordonnés et son maillage."""
-    cli_path, result_path = find_fine_boundary_files(source_case_dir)
-    with closing(TelemacFile(str(result_path), bnd_file=str(cli_path))) as fine_res:
-        xy, triangles = add_mesh_info(fine_res)
-
-    boundary_types = {row["node_id"]: row["bc_type"] for row in read_conlim_rows(cli_path)}
-    nodes, outside = fine_inlet_nodes(boundary_edges(triangles), boundary_types)
-
-    # Somme des longueurs en plan des arêtes entre deux nœuds à débit prescrit.
-    fine_line = xy[nodes].astype(float)
-    lengths = np.linalg.norm(np.diff(fine_line, axis=0), axis=1)
-    if not np.all(np.isfinite(lengths) & (lengths > 0)):
-        raise ValueError("La section fine contient une arête de longueur invalide.")
-    print(f"Section fine (indices Python) : {cli_path}")
-    print(f"{len(nodes)} nœuds, {len(lengths)} arêtes, longueur Q–Q = {lengths.sum():.3f} m")
-    for a, b, length in zip(nodes, nodes[1:], lengths):
-        print(f"  arête {a}–{b} : {length:.3f} m")
-    for node, adjacent in zip((nodes[0], nodes[-1]), outside):
-        x, y = xy[node]
+        plan = interpolation_plan(fine_xy, x8_xy)
+        outside = ~plan[2]
+        _, nearest = KDTree(fine_xy).query(x8_xy[outside])
+        fields = []
+        for name in ("FROTTEMENT", "FOND"):
+            fine_values = fine_mesh.get_data_value(name, 0).astype(np.float32)[:, None]
+            values = interpolate(fine_values, plan)
+            values[outside] = fine_values[nearest]
+            fields.append(values)
+        friction, bottom = fields
         print(
-            f"  extrémité {node} ({x:.3f}, {y:.3f}) {boundary_types[node]}, "
-            f"voisin {adjacent} {boundary_types[adjacent]}"
+            f"Strickler ×8 de {friction.min():.2f} à {friction.max():.2f}, cote du fond de {bottom.min():.2f} à "
+            f"{bottom.max():.2f} m, nœuds hors du maillage fin : {np.flatnonzero(outside).tolist()}"
         )
-    return nodes, xy, triangles
+        # Un fond constant passerait inaperçu : la normalisation le laisse tel quel.
+        if bottom.min() == bottom.max():
+            raise ValueError("Cote du fond constante sur le graphe ×8 : vérifier FOND dans le maillage fin.")
+
+        graph = mesh_graph(x8_mesh.tri)
+        graph["static"] = torch.tensor(np.concatenate([types, friction, bottom], axis=1))
+        multimesh = multimesh_graph(graph, x8_xy, [x16_mesh, x32_mesh])
+
+    torch.save(graph, graph_dir / "Mesh8_base.pt")
+    torch.save(multimesh, cfg.multimesh_path)
+    for name, edge_index in (("×8", graph["edge_index"]), ("multimaillage", multimesh["edge_index"])):
+        loops = int((edge_index[0] == edge_index[1]).sum())
+        print(f"Graphe {name} : {graph['num_nodes']} nœuds, {edge_index.shape[1]} arêtes dirigées, {loops} boucles")
+    print(f"Graphes écrits dans {graph_dir}")
 
 
-def inspect_x8_inlet(fine_line: np.ndarray, mesh_path: Path):
-    """Renvoie les longueurs P1 et leur répartition aux points d'intégration."""
-    with closing(TelemacFile(str(mesh_path))) as mesh:
-        xy, triangles = add_mesh_info(mesh)
+def inlet_line(fine_result):
+    """Nœuds fins à débit prescrit, ordonnés le long de la section depuis l'extrémité de plus petit indice."""
+    inlet = np.flatnonzero(node_types(fine_result)[:, PRESCRIBED_Q]).tolist()
+    edges = boundary_edges(fine_result.tri.triangles)
+    neighbors = {node: [] for node in inlet}
+    for a, b in edges[np.isin(edges, inlet).all(axis=1)].tolist():
+        neighbors[a].append(b)
+        neighbors[b].append(a)
+    # La section est une ligne ouverte : une extrémité n'a qu'un voisin, et chaque nœud mène au suivant.
+    line = [next(node for node in inlet if len(neighbors[node]) == 1)]
+    while len(line) < len(inlet):
+        line.append(next(node for node in neighbors[line[-1]] if node not in line[-2:]))
+    return line
 
-    edges = boundary_edges(triangles)
-    if not edges:
-        raise ValueError("Aucune arête de bord sur le ×8.")
-    edges = np.asarray(edges)
-    edge_xy = xy[edges].astype(float)
-    starts = edge_xy[:, 0]
-    directions = edge_xy[:, 1] - starts
+
+def project_inlet(line_xy, x8_mesh):
+    """Répartit la longueur de la section fine sur les nœuds ×8 avec les fonctions de forme P1.
+
+    Chaque arête fine est découpée en 32 parts. Le milieu d'une part est projeté sur l'arête de bord ×8
+    la plus proche, à l'abscisse ξ, et sa longueur est partagée entre les deux nœuds de cette arête selon
+    1 − ξ et ξ. Renvoie ces nœuds et ces longueurs, de forme (arêtes fines, 32, 2).
+    """
+    xy = node_positions(x8_mesh)
+    edges = boundary_edges(x8_mesh.tri.triangles)
+    starts = xy[edges[:, 0]]
+    directions = xy[edges[:, 1]] - starts
     squared_lengths = np.sum(directions**2, axis=1)
-    if not np.all(np.isfinite(squared_lengths) & (squared_lengths > 0)):
-        raise ValueError("Le bord ×8 contient une arête de longueur invalide.")
 
-    # Subdiviser les arêtes fines pour intégrer les changements d'arête ou de sommet projeté.
-    sample_nodes = []
-    sample_lengths = []
-    max_distance = 0.0
-    for start, end in zip(fine_line, fine_line[1:]):
-        segment = end - start
-        part_length = np.linalg.norm(segment) / len(INLET_MIDPOINTS)
-        points = start + INLET_MIDPOINTS[:, None] * segment
+    sample_nodes, sample_lengths, max_distance = [], [], 0.0
+    for start, end in zip(line_xy, line_xy[1:]):
+        points = start + INLET_MIDPOINTS[:, None] * (end - start)
         offsets = points[:, None, :] - starts
         fractions = np.clip(np.sum(offsets * directions, axis=2) / squared_lengths, 0, 1)
         distances = np.linalg.norm(offsets - fractions[:, :, None] * directions, axis=2)
         closest = distances.argmin(axis=1)
-        rows = np.arange(len(INLET_MIDPOINTS))
+        rows = np.arange(len(points))
         max_distance = max(max_distance, distances[rows, closest].max())
-
-        # Chaque point dépose une part de longueur fine selon les fonctions de forme 1−ξ et ξ.
         fraction = fractions[rows, closest]
+        part_length = np.linalg.norm(end - start) / len(points)
         sample_nodes.append(edges[closest])
         sample_lengths.append(part_length * np.column_stack((1 - fraction, fraction)))
-
-    sample_nodes = np.stack(sample_nodes)
-    sample_lengths = np.stack(sample_lengths)
-    node_lengths = np.bincount(sample_nodes.ravel(), weights=sample_lengths.ravel())
-    visited_edges = list(map(tuple, sample_nodes.reshape(-1, 2)))
-    fine_length = np.linalg.norm(np.diff(fine_line, axis=0), axis=1).sum()
-    np.testing.assert_allclose(node_lengths.sum(), fine_length, rtol=1e-10, atol=1e-10)
-
-    print(f"Projection de l'entrée sur {mesh_path}")
-    print(f"  écart maximal aux points de quadrature = {max_distance:.3f} m")
-    print(f"  arêtes ×8 retenues : {list(dict.fromkeys(visited_edges))}")
-    support = {node: float(length) for node, length in enumerate(node_lengths) if length > 0}
-    for node, length in support.items():
-        print(
-            f"  sommet {node}, longueur contributive = {length:.3f} m, "
-            f"poids = {length / fine_length:.6f}"
-        )
-    if any(not set(left).intersection(right) for left, right in zip(visited_edges, visited_edges[1:])):
-        raise ValueError("La projection de la section saute entre des arêtes ×8 non adjacentes.")
-    if len(support) < 2:
-        raise ValueError("La projection de la section est concentrée sur un seul sommet ×8.")
-    return support, sample_nodes, sample_lengths
+    print(f"Section projetée sur le bord ×8, écart maximal {max_distance:.3f} m")
+    return np.stack(sample_nodes), np.stack(sample_lengths)
 
 
-def build_graphs(output_dir: Path, cfg) -> None:
-    source_case_dir = Path(cfg.fine_res_dir)
-    fine_mesh_path = find_single_file(source_case_dir, ["*.slf", "*.geo"], "fine mesh")
-    cli_path, first_result_path = find_fine_boundary_files(source_case_dir)
-    x8_mesh_path = Path(cfg.x8_mesh_path)
-
-    if not filecmp.cmp(x8_mesh_path, Path(cfg.coarse_mesh_path), shallow=False):
-        raise ValueError("The source x8 mesh differs from the mesh used by the historical dataset.")
-
-    with (
-        closing(TelemacFile(str(fine_mesh_path))) as fine_mesh,
-        closing(TelemacFile(str(first_result_path), bnd_file=str(cli_path))) as fine_res,
-        closing(TelemacFile(str(x8_mesh_path))) as x8_mesh,
-    ):
-        fine_xy, _ = add_mesh_info(fine_mesh)
-        x8_xy, x8_triangles = add_mesh_info(x8_mesh)
-        interpolation_plan = build_interpolation_plan(fine_xy, x8_xy)
-        base_graph = build_x8_base_dataset(
-            fine_mesh,
-            fine_res,
-            cli_path,
-            x8_mesh,
-            interpolation_plan,
-            x8_xy,
-            x8_triangles,
-            output_dir,
-        )
-
-    multimesh_path = output_dir / Path(cfg.multimesh_path).name
-    create_multimesh(
-        base_graph_path=output_dir / X8_BASE_GRAPH_NAME,
-        fine_mesh_path=x8_mesh_path,
-        coarse_mesh_paths=[Path(cfg.x16_mesh_path), Path(cfg.x32_mesh_path)],
-        output_path=multimesh_path,
-        keep_self_loops=True,
-    )
-    multimesh = torch.load(multimesh_path, weights_only=True)
-    check_graphs(base_graph, multimesh)
-
-
-def inspect_inlet_discharge(
-    hydro_path: Path, start_hour: float, dt_seconds: float, node_lengths: dict[int, float]
-) -> None:
-    """Intègre le débit du .liq sur un pas et affiche sa répartition sur le ×8."""
-    times, flows, labels = load_liq_q_series(hydro_path)
-    if flows.shape[1] != 1:
-        raise ValueError(f"La Têt attend un seul débit amont dans {hydro_path}, trouvé {labels}.")
-    validate_liq_for_integration(times, flows, hydro_path)
-
-    start = start_hour * 3600.0
-    stop = start + dt_seconds
-    step_flows, volumes = integrate_liq_step(times, flows, start, stop)
-    volume = volumes[0]
-    mean_flow = volume / dt_seconds
-    linear_flow = mean_flow / sum(node_lengths.values())
-    node_flows = {node: linear_flow * length for node, length in node_lengths.items()}
-    distributed_volume = sum(node_flows.values()) * dt_seconds
-    if not np.isclose(distributed_volume, volume, rtol=1e-12, atol=1e-9):
-        raise ValueError("La somme des apports aux nœuds ×8 diffère du volume entrant.")
-
-    print(f"Hydrogramme {hydro_path} ({labels[0]}), pas [{start_hour:g}, {stop / 3600:g}] h")
-    print(f"  Q(t) = {step_flows[0, 0]:.3f} m³/s, Q(t+Δt) = {step_flows[-1, 0]:.3f} m³/s")
-    print(
-        f"  Q moyen = {mean_flow:.3f} m³/s, débit linéique = {linear_flow:.3f} m²/s, "
-        f"volume = {volume:.3f} m³"
-    )
-    for node, flow in node_flows.items():
-        print(f"  nœud ×8 {node}, apport = {flow:.3f} m³/s, volume = {flow * dt_seconds:.3f} m³")
-
-
-def inward_inlet_normals(nodes, xy, triangles, segments, lengths):
-    """Oriente la normale de chaque arête vers son triangle incident."""
-    normals = np.column_stack((-segments[:, 1], segments[:, 0])) / lengths[:, None]
-    for edge, (a, b) in enumerate(zip(nodes, nodes[1:])):
-        incident = (triangles == a).any(axis=1) & (triangles == b).any(axis=1)
-        triangle, = triangles[incident]
-        opposite, = set(triangle) - {a, b}
-        orientation = normals[edge] @ (xy[opposite] - xy[a])
-        if orientation == 0:
-            raise ValueError(f"Triangle incident dégénéré sur l'arête fine {a}–{b}.")
-        if orientation < 0:
+def inward_normals(line, xy, triangles):
+    """Normale unitaire de chaque arête de la section, orientée vers l'intérieur du domaine."""
+    segments = np.diff(xy[line], axis=0)
+    normals = np.column_stack((-segments[:, 1], segments[:, 0])) / np.linalg.norm(segments, axis=1)[:, None]
+    for edge, (a, b) in enumerate(zip(line, line[1:])):
+        # Une arête de bord n'appartient qu'à un triangle : son troisième sommet est à l'intérieur.
+        triangle, = triangles[(triangles == a).any(axis=1) & (triangles == b).any(axis=1)]
+        opposite, = set(triangle.tolist()) - {a, b}
+        if normals[edge] @ (xy[opposite] - xy[a]) < 0:
             normals[edge] *= -1
     return normals
 
 
-def inlet_flux_snapshots(result_path, hydro_path, nodes, xy, triangles, normals):
-    """Reconstruit le flux normal lors de la montée et au pic échantillonné."""
-    liq_times, liq_flows, _ = load_liq_q_series(hydro_path)
-    validate_liq_for_integration(liq_times, liq_flows, hydro_path)
-    liq_flow, = liq_flows.T
-    with closing(TelemacFile(str(result_path))) as result:
-        result_xy, result_triangles = add_mesh_info(result)
-        if not (np.array_equal(result_xy, xy) and np.array_equal(result_triangles, triangles)):
-            raise ValueError(f"{result_path}: maillage différent de celui qui porte les indices du .cli.")
-        times = result.times
-        records = np.flatnonzero((times >= liq_times[0]) & (times <= liq_times[-1]))
-        if len(records) < 2 or not times[records[0]] <= liq_times[liq_flow.argmax()] <= times[records[-1]]:
-            raise ValueError(f"{result_path}: les sorties couvertes par le .liq ne couvrent pas le pic.")
-        discharges = np.interp(times[records], liq_times, liq_flow)
-        peak = int(discharges.argmax())
-        if peak == 0:
-            raise ValueError(f"{result_path}: aucun enregistrement de montée avant le pic.")
-        rise = discharges[peak] - discharges[0]
-        stages = []
-        for part in (0.5, 0.75):
-            target = discharges[0] + part * rise
-            stages.append((f"Montée {part:.0%}", int(np.argmin(abs(discharges[:peak] - target)))))
-        stages.append(("Pic", peak))
-        variables = (
-            ("WATER DEPTH", "VELOCITY U", "VELOCITY V")
-            if "WATER DEPTH" in result.varnames else ("HAUTEUR D'EAU", "VITESSE U", "VITESSE V")
-        )
-        for stage, index in stages:
-            record = int(records[index])
-            # Interpoler les états nodaux bruts aux mêmes milieux que la projection d'E8.
-            fields = np.column_stack([result.get_data_value(var, record)[nodes] for var in variables])
-            at_midpoints = fields[:-1, None] + INLET_MIDPOINTS[None, :, None] * np.diff(fields, axis=0)[:, None]
-            normal_velocity = (at_midpoints[..., 1:] * normals[:, None]).sum(axis=2)
-            flux = at_midpoints[..., 0] * normal_velocity
-            if not np.isfinite(flux).all():
-                raise ValueError(f"{result_path}: flux normal non fini à t={times[record]:g} s.")
-            yield stage, times[record] / 3600, discharges[index], flux
+def inspect_inlet_flux(cfg, line, xy, triangles, sample_nodes, sample_lengths):
+    """Mesure sur TELEMAC la part du débit qui entre par chaque nœud ×8 de la section.
 
-
-def inspect_inlet_flux(cfg, nodes, xy, triangles, node_lengths, sample_nodes, sample_lengths):
-    """Compare le débit normal TELEMAC et les poids de section déjà utilisés par E8."""
+    Pour deux crues d'entraînement par groupe, à 50 % et 75 % de la montée puis au pic, le flux normal
+    h (u·n) est interpolé aux mêmes points que la projection de la section, puis réparti sur les nœuds ×8
+    avec les mêmes fonctions de forme. La moyenne des parts donne `inlet_flow_fractions` d'E9.
+    """
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
+    events = [f"Group_{group}_peak_{peak}" for group, peak in FLUX_EVENTS]
+    if not set(events) <= set(cfg.train_events):
+        raise ValueError("Les fractions d'E9 se mesurent sur des crues d'entraînement.")
     output_dir = Path(cfg.article_results_dir) / "inlet_flux"
-    if output_dir.exists():
-        raise FileExistsError(f"Diagnostic déjà présent : {output_dir}")
+    output_dir.mkdir(parents=True)  # un diagnostic existant n'est jamais remplacé
 
-    section_path = Path(cfg.graph_dir) / "inlet_section.yaml"
-    section, = OmegaConf.load(section_path).inlet_sections
-    e8_lengths = dict(section)
-    if e8_lengths.keys() != node_lengths.keys():
-        raise ValueError(f"{section_path}: les sommets de la section diffèrent de la projection.")
-    x8_nodes = sorted(node_lengths)
-    lengths_e8 = np.array([e8_lengths[node] for node in x8_nodes])
-    np.testing.assert_allclose(lengths_e8, [node_lengths[node] for node in x8_nodes], rtol=1e-10, atol=1e-8)
-    shares_e8 = lengths_e8 / lengths_e8.sum()
+    lengths = np.linalg.norm(np.diff(xy[line], axis=0), axis=1)
+    normals = inward_normals(line, xy, triangles)
+    abscissas = np.cumsum(lengths) - lengths / 2  # milieu de chaque arête fine
+    node_lengths = np.bincount(sample_nodes.ravel(), weights=sample_lengths.ravel())
+    x8_nodes = np.flatnonzero(node_lengths)
+    length_shares = node_lengths[x8_nodes] / node_lengths[x8_nodes].sum()  # répartition d'E8
 
-    segments = np.diff(xy[nodes].astype(float), axis=0)
-    lengths = np.linalg.norm(segments, axis=1)
-    normals = inward_inlet_normals(nodes, xy, triangles, segments, lengths)
-    distances = np.cumsum(lengths) - lengths / 2
-    training_hydrographs = {Path(path).name: Path(path) for path in cfg.hydro_dir}
-    result_dir = Path(cfg.fine_res_dir)
-
-    node_rows, profile_rows = [], []
+    node_rows, profile_rows, all_shares = [], [], []
     fig, axes = plt.subplots(4, 2, figsize=(10, 10), sharex=True, sharey="col", constrained_layout=True)
-    for group, panels in enumerate(axes, start=1):
-        for peak, ax in zip((1800, 3200), panels):
-            event = f"Group_{group}_peak_{peak}"
-            result_path = find_single_file(result_dir, [f"{event}.res", f"{event}_{event}.res"], event)
-            hydro_path = training_hydrographs[f"generated_hydrographs_{event}.liq"]
-            snapshots = inlet_flux_snapshots(result_path, hydro_path, nodes, xy, triangles, normals)
-            for stage, hour, q_liq, flux in snapshots:
+    for event, (group, peak_flow), ax in zip(events, FLUX_EVENTS, axes.flat):
+        liq_times, liq_flows = load_hydrograph(Path(cfg.hydro_data_dir) / f"generated_hydrographs_{event}.liq")
+        with closing(TelemacFile(str(result_path(Path(cfg.fine_res_dir), event)))) as result:
+            if not np.array_equal(node_positions(result)[line], xy[line]):
+                raise ValueError(f"{event} : le maillage diffère de celui qui porte la section.")
+            # Enregistrements couverts par l'hydrogramme : 50 % et 75 % de la montée, puis le pic.
+            records = np.flatnonzero((result.times >= liq_times[0]) & (result.times <= liq_times[-1]))
+            discharges = np.interp(result.times[records], liq_times, liq_flows[:, 0])
+            peak = int(discharges.argmax())
+            rise = discharges[peak] - discharges[0]
+            stages = [
+                (f"Montée {part:.0%}", int(np.argmin(abs(discharges[:peak] - (discharges[0] + part * rise)))))
+                for part in (0.5, 0.75)
+            ]
+            for stage, index in [*stages, ("Pic", peak)]:
+                record = int(records[index])
+                hour, q_liq = result.times[record] / 3600, discharges[index]
+                fields = np.column_stack([
+                    result.get_data_value(name, record)[line] for name in ("HAUTEUR D'EAU", "VITESSE U", "VITESSE V")
+                ])
+                at_midpoints = fields[:-1, None] + INLET_MIDPOINTS[None, :, None] * np.diff(fields, axis=0)[:, None]
+                flux = at_midpoints[..., 0] * (at_midpoints[..., 1:] * normals[:, None]).sum(axis=2)  # h (u·n)
+
                 edge_flows = flux.mean(axis=1) * lengths
                 q_fine = edge_flows.sum()
-                apportioned = np.bincount(
-                    sample_nodes.ravel(), weights=(sample_lengths * flux[..., None]).ravel(),
-                )[x8_nodes]
-                np.testing.assert_allclose(apportioned.sum(), q_fine, rtol=1e-12, atol=1e-9)
-                shares = apportioned / q_fine if q_fine > 0 else np.full(len(x8_nodes), np.nan)
+                node_flows = np.bincount(sample_nodes.ravel(), weights=(sample_lengths * flux[..., None]).ravel())
+                q_nodes = node_flows[x8_nodes]
+                shares = q_nodes / q_fine
+                all_shares.append(shares)
                 reverse_flow = np.maximum(-flux, 0).mean(axis=1) @ lengths
                 delta_q = q_fine - q_liq
-                delta_q_pct = 100 * delta_q / q_liq if q_liq != 0 else np.nan
+                delta_q_pct = 100 * delta_q / q_liq
                 print(
                     f"{event}, {stage} à {hour:g} h, Q .res = {q_fine:.3f}, Q .liq = {q_liq:.3f} m³/s, "
                     f"écart = {delta_q:+.3f} m³/s ({delta_q_pct:+.2f} %), flux sortant = {reverse_flow:.3f} m³/s, "
-                    f"parts ×8 = {dict(zip(x8_nodes, np.round(100 * shares, 2).tolist()))} %"
+                    f"parts ×8 = {dict(zip(x8_nodes.tolist(), np.round(100 * shares, 2).tolist()))} %"
                 )
-                for node, q_node, share, share_e8 in zip(x8_nodes, apportioned, shares, shares_e8):
+                for node, q_node, share, length_share in zip(x8_nodes, q_nodes, shares, length_shares):
                     node_rows.append((
                         event, stage, hour, q_liq, q_fine, delta_q, delta_q_pct, reverse_flow,
-                        node, q_node, share, share_e8, 100 * (share - share_e8),
+                        node, q_node, share, length_share, 100 * (share - length_share),
                     ))
-                for a, b, distance, q_edge, length in zip(nodes, nodes[1:], distances, edge_flows, lengths):
-                    profile_rows.append((event, stage, hour, a, b, distance, q_edge / length, q_edge))
-                ax.plot(distances, edge_flows / lengths, label=f"{stage} ({hour:g} h)")
-                if stage == "Pic":
-                    ax.axhline(q_liq / lengths.sum(), color="0.45", linestyle="--", label="E8 uniforme au pic")
-            ax.set_title(f"Groupe {group}, pic {peak} m³/s")
-            ax.legend(fontsize=7)
-        panels[0].set_ylabel("Flux normal (m²/s)")
+                for a, b, abscissa, q_edge, length in zip(line, line[1:], abscissas, edge_flows, lengths):
+                    profile_rows.append((event, stage, hour, a, b, abscissa, q_edge / length, q_edge))
+                ax.plot(abscissas, edge_flows / lengths, label=f"{stage} ({hour:g} h)")
+            ax.axhline(q_liq / lengths.sum(), color="0.45", linestyle="--", label="E8 uniforme au pic")
+        ax.set_title(f"Groupe {group}, pic {peak_flow} m³/s")
+        ax.legend(fontsize=7)
+    for ax in axes[:, 0]:
+        ax.set_ylabel("Flux normal (m²/s)")
     for ax in axes[-1]:
-        ax.set_xlabel(f"Abscisse sur la section fine depuis le nœud {nodes[0]} (m)")
+        ax.set_xlabel(f"Abscisse sur la section fine depuis le nœud {line[0]} (m)")
+    fig.savefig(output_dir / "inlet_flux_profile.pdf")
 
-    output_dir.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix=".inlet-flux-", dir=output_dir.parent) as temp_dir:
-        staged = Path(temp_dir)
-        with (staged / "inlet_flux_by_node.csv").open("w", newline="") as handle:
-            writer = csv.writer(handle)
-            writer.writerow((
-                "event", "stage", "time_h", "q_liq_m3s", "q_fine_m3s", "delta_q_m3s", "delta_q_pct", "reverse_flow_m3s",
-                "x8_node", "q_node_m3s", "share", "e8_share", "delta_share_pp",
-            ))
-            writer.writerows(node_rows)
-        with (staged / "inlet_flux_profile.csv").open("w", newline="") as handle:
-            writer = csv.writer(handle)
-            writer.writerow(("event", "stage", "time_h", "start_node", "end_node", "s_mid_m", "q_normal_m2s", "q_edge_m3s"))
-            writer.writerows(profile_rows)
-        fig.savefig(staged / "inlet_flux_profile.pdf")
-        plt.close(fig)
-        staged.rename(output_dir)
-    print(f"Diagnostic du flux sur la section d'entrée : {output_dir}")
+    with open(output_dir / "inlet_flux_by_node.csv", "w", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow((
+            "event", "stage", "time_h", "q_liq_m3s", "q_fine_m3s", "delta_q_m3s", "delta_q_pct", "reverse_flow_m3s",
+            "x8_node", "q_node_m3s", "share", "e8_share", "delta_share_pp",
+        ))
+        writer.writerows(node_rows)
+    with open(output_dir / "inlet_flux_profile.csv", "w", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(("event", "stage", "time_h", "start_node", "end_node", "s_mid_m", "q_normal_m2s", "q_edge_m3s"))
+        writer.writerows(profile_rows)
+    fractions = dict(zip(x8_nodes.tolist(), np.mean(all_shares, axis=0).tolist()))
+    print(f"Fractions moyennes des {len(all_shares)} instantanés (inlet_flow_fractions d'E9) : {fractions}")
+    print(f"Diagnostic du flux d'entrée : {output_dir}")
 
 
-def export_inlet_section(path: Path, node_lengths: dict[int, float]) -> None:
-    """Enregistre les longueurs P1 à pleine précision pour E8."""
-    section = {"inlet_sections": [[[node, length] for node, length in node_lengths.items()]]}
-    with TemporaryDirectory(prefix=".inlet-section-", dir=path.parent) as temp_dir:
-        temporary = Path(temp_dir) / path.name
-        OmegaConf.save(OmegaConf.create(section), temporary)
-        # Publier le fichier complet et accepter une relance si la géométrie est identique.
-        try:
-            os.link(temporary, path)
-        except FileExistsError:
-            if OmegaConf.to_container(OmegaConf.load(path)) != section:
-                raise FileExistsError(f"La section existe déjà avec une autre géométrie : {path}") from None
-    print(f"Section ×8 enregistrée dans {path}")
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Prépare les graphes de la Têt.")
-    inspection = parser.add_mutually_exclusive_group()
-    inspection.add_argument("--inspect-fine-inlet", action="store_true", help="Affiche la section d'entrée fine.")
-    inspection.add_argument("--inspect-x8-inlet", action="store_true", help="Affiche les contributions P1 sur le ×8.")
-    inspection.add_argument("--export-inlet-section", action="store_true", help="Enregistre la section ×8 pour E8.")
-    inspection.add_argument("--inspect-inlet-flux", action="store_true", help="Compare le flux normal TELEMAC aux poids d'E8.")
-    inspection.add_argument(
-        "--inspect-inlet-discharge", nargs="?", const=17.5, type=float, metavar="HEURE",
-        help="Affiche aussi les apports par sommet sur un pas (heure de début par défaut 17,5).",
-    )
+def main():
+    parser = argparse.ArgumentParser(description="Prépare les graphes et la section d'entrée de la Têt.")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--export-inlet-section", action="store_true", help="enregistre les longueurs P1 de la section")
+    modes.add_argument("--inspect-inlet-flux", action="store_true", help="mesure sur TELEMAC les parts du débit")
     args = parser.parse_args()
-    cfg = OmegaConf.load(SCRIPT_DIR / "conf" / "papier_ghost" / "base.yaml")
-    if args.inspect_fine_inlet:
-        inspect_fine_inlet(Path(cfg.fine_res_dir))
-        return
-    if any((args.inspect_x8_inlet, args.export_inlet_section, args.inspect_inlet_discharge is not None, args.inspect_inlet_flux)):
-        nodes, xy, triangles = inspect_fine_inlet(Path(cfg.fine_res_dir))
-        node_lengths, sample_nodes, sample_lengths = inspect_x8_inlet(
-            xy[nodes].astype(float), Path(cfg.coarse_mesh_path),
-        )
-        if args.inspect_inlet_flux:
-            inspect_inlet_flux(cfg, nodes, xy, triangles, node_lengths, sample_nodes, sample_lengths)
-        if args.export_inlet_section:
-            export_inlet_section(Path(cfg.graph_dir) / "inlet_section.yaml", node_lengths)
-        if args.inspect_inlet_discharge is not None:
-            inspect_inlet_discharge(
-                Path(cfg.hydro_dir[0]), args.inspect_inlet_discharge, cfg.dt_seconds, node_lengths
-            )
+    cfg = OmegaConf.load(BIN_DIR / "conf" / "papier_ghost" / "base.yaml")
+    if not (args.export_inlet_section or args.inspect_inlet_flux):
+        build_graphs(cfg)
         return
 
-    graph_dir = Path(cfg.graph_dir)
-    if os.path.lexists(graph_dir):
-        raise FileExistsError(f"Graph directory already exists: {graph_dir}")
+    with open_fine_result(cfg) as fine_result, closing(TelemacFile(cfg.x8_mesh_path)) as x8_mesh:
+        xy, triangles = node_positions(fine_result), fine_result.tri.triangles
+        line = inlet_line(fine_result)
+        sample_nodes, sample_lengths = project_inlet(xy[line], x8_mesh)
+    node_lengths = np.bincount(sample_nodes.ravel(), weights=sample_lengths.ravel())
+    section = [[int(node), float(node_lengths[node])] for node in np.flatnonzero(node_lengths)]
+    print(
+        f"Section fine de {len(line)} nœuds, du nœud {line[0]} au nœud {line[-1]}, "
+        f"longueur {node_lengths.sum():.3f} m"
+    )
+    for node, length in section:
+        print(f"  nœud ×8 {node} : longueur {length:.3f} m, part {length / node_lengths.sum():.6f}")
 
-    graph_dir.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix=".prepare-graphs-", dir=graph_dir.parent) as tmp_dir:
-        output_dir = Path(tmp_dir) / graph_dir.name
-        output_dir.mkdir()
-        build_graphs(output_dir, cfg)
-        output_dir.rename(graph_dir)
-    print(f"Graphs ready: {graph_dir}")
+    if args.export_inlet_section:
+        path = Path(cfg.graph_dir) / "inlet_section.yaml"
+        with open(path, "x") as handle:  # une section existante n'est jamais remplacée
+            yaml.safe_dump({"inlet_sections": [section]}, handle)
+        print(f"Section ×8 enregistrée dans {path}")
+    else:
+        inspect_inlet_flux(cfg, line, xy, triangles, sample_nodes, sample_lengths)
 
 
 if __name__ == "__main__":

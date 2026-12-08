@@ -18,20 +18,15 @@ else
 fi
 cd -- "$bin_dir"
 
-if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
-  echo "Usage: sbatch train_push_source_nodes.sh papier_ghost/E1 [resume]" >&2
-  exit 1
-fi
-if [ "$#" -eq 2 ] && [ "$2" != resume ]; then
-  echo "Usage: sbatch train_push_source_nodes.sh papier_ghost/E1 [resume]" >&2
+if [ "$#" -lt 1 ]; then
+  echo "Usage: sbatch train_push_source_nodes.sh CONFIG [resume] [clé=valeur ...]" >&2
   exit 1
 fi
 
 git_commit=${TURPAN_COMMIT:-$(git -C "$bin_dir/.." rev-parse --short HEAD)}
 echo "Commit: $git_commit"
 echo "Entrypoint: bin/train_push_source_nodes.py"
-echo "Configuration: $1"
-echo "Mode: ${2:-new}"
+echo "Arguments: $*"
 
 image=/work/conteneurs/calmip/build_container/physicsnemo.sif
 # PhysicsNeMo 1.3.0, torch_scatter et Hydra, installés par install_pyg_env.sh.

@@ -1,8 +1,13 @@
 # @package _global_
+# Phase de pushforward : se lance avec `resume`, dans le dossier de la phase à un pas.
 
 defaults:
-  - E8
+  - E8_point_one_step
   - _self_
 
-experiment: E8_point
-inlet_point_node: 12770
+sequence_length: 3
+overlap: 3
+pf_warmup_epochs: 150
+pf_start_epoch: 601
+epochs: 901
+init_epoch: 600  # dernière époque de la phase à un pas

@@ -1,473 +1,198 @@
-import os
+"""Entraîne le MeshGraphNet à ghost nodes, à un pas puis en pushforward.
+
+    python train_push_source_nodes.py CONFIG [resume] [clé=valeur ...]
+
+CONFIG désigne un YAML de bin/conf sans extension, par exemple papier_ghost/E9_one_step. `resume`
+reprend au dernier checkpoint du dossier de l'expérience. Un couple clé=valeur remplace une valeur du
+YAML, par exemple seed=1.
+"""
+import random
+import shutil
 import sys
 import time
-import random
 from pathlib import Path
 
-import hydra
 import numpy as np
 import torch
-
-from hydra.utils import to_absolute_path
-from omegaconf import DictConfig, open_dict
+from hydra import compose, initialize_config_dir
 from torch.cuda.amp import GradScaler, autocast
+from torch.nn.functional import mse_loss
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 
-project_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ""))
-if project_path not in sys.path:
-    sys.path.append(project_path)
+BIN_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(BIN_DIR.parent))
 
-from python.create_dgl_dataset import TelemacDatasetWithSourceNodes, collate_source_sequences, save_json
-from python.CustomMeshGraphNet import MeshGraphNetWithSourceNodes
-from python.ghost_nodes import edge_features_with_ghost_forcing, load_inlet_sections
+from python.CustomMeshGraphNet import build_model  # noqa: E402
+from python.rollout import load_normalization, next_input, physical_delta, physical_state  # noqa: E402
+from python.telemac_dataset import STATS_FILES, TelemacDatasetWithSourceNodes, collate_sequences  # noqa: E402
 
-from physicsnemo.distributed.manager import DistributedManager
-from physicsnemo.launch.logging import PythonLogger, RankZeroLoggingWrapper
-from physicsnemo.launch.utils import load_checkpoint, save_checkpoint
+from physicsnemo.distributed.manager import DistributedManager  # noqa: E402
+from physicsnemo.launch.logging import PythonLogger, RankZeroLoggingWrapper  # noqa: E402
+from physicsnemo.launch.utils import load_checkpoint, save_checkpoint  # noqa: E402
 
-
-def seed_everything(seed: int) -> None:
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+try:  # Adam de NVIDIA Apex quand l'image le fournit, celui de PyTorch sinon
+    from apex.optimizers import FusedAdam as Adam  # noqa: E402
+except ImportError:
+    from torch.optim import Adam  # noqa: E402
 
 
-def configure_resume(cfg: DictConfig, ckpt_path: Path) -> int:
-    model_epochs = {
-        int(path.name.split(".")[-2])
-        for path in ckpt_path.glob("*.0.*.mdlus")
-    }
-    state_epochs = {
-        int(path.name.split(".")[-2])
-        for path in ckpt_path.glob("checkpoint.0.*.pt")
-    }
-    complete_epochs = model_epochs & state_epochs
-    if not complete_epochs:
-        raise FileNotFoundError(f"Aucun checkpoint complet trouvé dans {ckpt_path}")
+def complete_epochs(ckpt_dir):
+    """Époques dont le dossier contient à la fois les poids et l'état de l'optimiseur."""
+    def epochs(pattern):
+        return {int(path.name.split(".")[-2]) for path in ckpt_dir.glob(pattern)}
 
-    epoch = max(complete_epochs)
-    init_epoch = cfg.get("init_epoch")
-    if init_epoch is not None and epoch < init_epoch:
-        raise ValueError(
-            f"Checkpoint complet requis à partir de l’époque {init_epoch}, trouvé {epoch} dans {ckpt_path}."
-        )
-    with open_dict(cfg):
-        cfg.train_from_scratch = False
-        cfg.init_ckpt_path = str(ckpt_path)
-        cfg.init_epoch = epoch
-        cfg.resume_training = True
-    return epoch
+    return epochs("MeshGraphNet.0.*.mdlus") & epochs("checkpoint.0.*.pt")
 
 
-class SourceNodeTrainer:
-    def __init__(self, cfg: DictConfig, r0: RankZeroLoggingWrapper):
-        assert DistributedManager.is_initialized()
-        self.dist = DistributedManager()
-        self.amp = bool(getattr(cfg, "amp", False)) and self.dist.device.type == "cuda"
+def teacher_forcing_probability(cfg, epoch):
+    """Probabilité de repartir de l'état de référence plutôt que de l'état prédit.
 
-        self.sequence_length = int(cfg.sequence_length)
-        if self.sequence_length < 1:
-            raise ValueError("sequence_length doit etre >= 1.")
-        self.use_q_feature = bool(getattr(cfg, "use_q_feature", False))
-
-        hydro_files = getattr(cfg, "hydro_dir", None)
-        cli_file = getattr(cfg, "cli_file", None)
-        inlet_node_lists = getattr(cfg, "inlet_node_lists", None)
-        inlet_sections = load_inlet_sections(cfg)
-        if hydro_files is None:
-            raise ValueError("hydro_dir is required for source-node training.")
-        if cli_file is None and inlet_node_lists is None and inlet_sections is None:
-            raise ValueError("Provide cli_file, inlet_node_lists or inlet_section_path in config.")
-
-        output_ckpt = to_absolute_path(cfg.ckpt_path)
-        resuming = not cfg.get("train_from_scratch", False) and cfg.get("resume_training", True)
-        stats_ckpt = to_absolute_path(cfg.get("init_ckpt_path", output_ckpt)) if resuming else output_ckpt
-
-        self.dataset = TelemacDatasetWithSourceNodes(
-            name="telemac_train_source_nodes",
-            data_dir=to_absolute_path(cfg.data_dir),
-            dynamic_data_files=[to_absolute_path(p) for p in cfg.dynamic_dir],
-            hydro_data_files=[to_absolute_path(p) for p in hydro_files],
-            cli_file=to_absolute_path(cli_file) if cli_file else None,
-            inlet_node_lists=inlet_node_lists,
-            inlet_sections=inlet_sections,
-            inlet_flow_fractions=cfg.get("inlet_flow_fractions"),
-            use_q_feature=self.use_q_feature,
-            use_next_q=cfg.get("use_next_q", False),
-            # The split selects how statistics are obtained, independently of the event list.
-            split="test" if resuming else "train",
-            ckpt_path=stats_ckpt,
-            normalize=True,
-            sequence_length=self.sequence_length,
-            overlap=int(getattr(cfg, "overlap", self.sequence_length)),
-            dt_seconds=float(getattr(cfg, "dt_seconds", 1800.0)),
-        )
-
-        expected_phys_features = (
-            self.dataset.base_graph.static.shape[1]
-            + self.dataset.physical_dynamic_dim
-        )
-        if int(cfg.num_input_features) != int(expected_phys_features):
-            raise ValueError(
-                f"num_input_features={cfg.num_input_features} incompatible with source-node dataset "
-                f"({expected_phys_features})."
-            )
-
-        expected_source_features = len(self.dataset.source_feature_names)
-        cfg_source_dim = getattr(cfg, "num_input_features_source", None)
-        if cfg_source_dim is not None and int(cfg_source_dim) != int(expected_source_features):
-            raise ValueError(
-                f"num_input_features_source={cfg_source_dim} incompatible with source-node dataset "
-                f"({expected_source_features})."
-            )
-
-        sampler = None
-        if self.dist.world_size > 1:
-            # Même tirage que GraphDataLoader(use_ddp=True) de DGL : graine 0, sans set_epoch,
-            # donc la même permutation à chaque époque.
-            sampler = DistributedSampler(self.dataset, shuffle=True, seed=0, drop_last=True)
-        self.dataloader = DataLoader(
-            self.dataset,
-            batch_size=cfg.batch_size,
-            shuffle=sampler is None,
-            drop_last=sampler is None,
-            pin_memory=True,
-            sampler=sampler,
-            num_workers=cfg.num_dataloader_workers,
-            collate_fn=collate_source_sequences,
-        )
-
-        hidden_dim = int(getattr(cfg, "hidden_dim", 64))
-        self.model = MeshGraphNetWithSourceNodes(
-            input_dim_nodes_phys=expected_phys_features,
-            input_dim_nodes_src=expected_source_features,
-            input_dim_edges=cfg.num_edge_features,
-            output_dim=cfg.num_output_features,
-            processor_size=cfg.mp_layers,
-            hidden_dim_processor=hidden_dim,
-            hidden_dim_node_encoder=hidden_dim,
-            hidden_dim_edge_encoder=hidden_dim,
-            hidden_dim_node_decoder=hidden_dim,
-            do_concat_trick=cfg.do_concat_trick,
-            num_processor_checkpoint_segments=cfg.num_processor_checkpoint_segments,
-        ).to(self.dist.device)
-
-        if bool(cfg.jit):
-            if not getattr(self.model, "meta", None) or not getattr(self.model.meta, "jit", False):
-                raise ValueError("MeshGraphNetWithSourceNodes n'est pas JIT-compatible.")
-            self.model = torch.jit.script(self.model).to(self.dist.device)
-
-        if self.dist.world_size > 1:
-            self.model = DistributedDataParallel(
-                self.model,
-                device_ids=[self.dist.local_rank],
-                output_device=self.dist.device,
-                broadcast_buffers=self.dist.broadcast_buffers,
-                find_unused_parameters=self.dist.find_unused_parameters,
-            )
-
-        self.model.train()
-        self.criterion = torch.nn.MSELoss()
-
-        self.optimizer = None
-        try:
-            if bool(cfg.use_apex):
-                from apex.optimizers import FusedAdam
-
-                self.optimizer = FusedAdam(self.model.parameters(), lr=cfg.lr)
-        except ImportError:
-            r0.warning("Apex non installe, utilisation d'Adam standard.")
-
-        if self.optimizer is None:
-            self.optimizer = torch.optim.Adam(self.model.parameters(), lr=cfg.lr)
-
-        if str(getattr(cfg, "lr_scheduler", "exponential")) == "warmup_cosine":
-            warmup_epochs = int(cfg.lr_warmup_epochs)
-            warmup = torch.optim.lr_scheduler.LinearLR(
-                self.optimizer,
-                start_factor=float(cfg.lr_warmup_start) / float(cfg.lr),
-                total_iters=warmup_epochs,
-            )
-            cosine = torch.optim.lr_scheduler.CosineAnnealingLR(
-                self.optimizer,
-                T_max=int(cfg.epochs) - warmup_epochs,
-                eta_min=float(cfg.lr_min),
-            )
-            self.scheduler = torch.optim.lr_scheduler.SequentialLR(
-                self.optimizer,
-                schedulers=[warmup, cosine],
-                milestones=[warmup_epochs],
-            )
-        else:
-            self.scheduler = torch.optim.lr_scheduler.LambdaLR(
-                self.optimizer,
-                lr_lambda=lambda epoch: cfg.lr_decay_rate**epoch,
-            )
-        self.scaler = GradScaler(enabled=self.amp)
-
-        if self.dist.world_size > 1:
-            torch.distributed.barrier()
-
-        self.epoch_init = self._load_init_weights(cfg, r0)
-        if resuming and self.dist.rank == 0 and Path(stats_ckpt).resolve() != Path(output_ckpt).resolve():
-            save_json(self.dataset.node_stats, output_ckpt, "node_stats.json")
-            save_json(self.dataset.edge_stats, output_ckpt, "edge_stats.json")
-            save_json(self.dataset.source_stats, output_ckpt, "source_stats.json")
-
-        self.pf_start_epoch = int(getattr(cfg, "pf_start_epoch", self.epoch_init))
-        self.pf_warmup_epochs = int(getattr(cfg, "pf_warmup_epochs", 0))
-        self.p_tf = (
-            lambda epoch: 0.0
-            if self.pf_warmup_epochs <= 0
-            else max(0.0, 1.0 - max(0, epoch - self.pf_start_epoch) / self.pf_warmup_epochs)
-        )
-
-        node_stats = self.dataset.node_stats
-        self.mx = torch.tensor(
-            [node_stats["h"].item(), node_stats["u"].item(), node_stats["v"].item()],
-            dtype=torch.float32,
-            device=self.dist.device,
-        )
-        self.sx = torch.tensor(
-            [node_stats["h_std"].item(), node_stats["u_std"].item(), node_stats["v_std"].item()],
-            dtype=torch.float32,
-            device=self.dist.device,
-        )
-        self.my = torch.tensor(
-            [node_stats["delta_h"].item(), node_stats["delta_u"].item(), node_stats["delta_v"].item()],
-            dtype=torch.float32,
-            device=self.dist.device,
-        )
-        self.sy = torch.tensor(
-            [
-                node_stats["delta_h_std"].item(),
-                node_stats["delta_u_std"].item(),
-                node_stats["delta_v_std"].item(),
-            ],
-            dtype=torch.float32,
-            device=self.dist.device,
-        )
-
-        self.static_dim = self.dataset.base_graph.static.shape[1]
-        self.physical_dynamic_dim = self.dataset.physical_dynamic_dim
-
-    def _load_init_weights(self, cfg: DictConfig, r0: RankZeroLoggingWrapper) -> int:
-        if bool(getattr(cfg, "train_from_scratch", False)):
-            r0.info("train_from_scratch=True, skipping checkpoint loading.")
-            return 1
-
-        init_ckpt_path = to_absolute_path(getattr(cfg, "init_ckpt_path", cfg.ckpt_path))
-        init_epoch = getattr(cfg, "init_epoch", None)
-        resume_training = bool(getattr(cfg, "resume_training", True))
-        if not Path(init_ckpt_path).exists():
-            raise FileNotFoundError(f"Checkpoint introuvable: {init_ckpt_path}")
-
-        load_kwargs = {
-            "models": self.model,
-            "device": self.dist.device,
-        }
-        if init_epoch is not None:
-            init_epoch = int(init_epoch)
-            model = self.model.module if isinstance(self.model, DistributedDataParallel) else self.model
-            model_path = Path(init_ckpt_path) / f"{model.meta.name}.0.{init_epoch}.mdlus"
-            if not model_path.is_file():
-                raise FileNotFoundError(f"Poids d'initialisation introuvables: {model_path}")
-            load_kwargs["epoch"] = init_epoch
-        if resume_training:
-            load_kwargs.update(
-                optimizer=self.optimizer,
-                scheduler=self.scheduler,
-                scaler=self.scaler,
-            )
-
-        try:
-            loaded_epoch = load_checkpoint(init_ckpt_path, **load_kwargs)
-        except Exception as exc:
-            raise RuntimeError(
-                "Could not load this checkpoint into MeshGraphNetWithSourceNodes. "
-                "If the checkpoint comes from the old MeshGraphNet architecture, "
-                "start with train_from_scratch=true. Use resume_training=false to "
-                "load model weights without optimizer state."
-            ) from exc
-
-        if resume_training and init_epoch is not None and int(loaded_epoch or 0) != init_epoch:
-            raise RuntimeError(f"État d'entraînement de l'époque {init_epoch} absent dans {init_ckpt_path}")
-        checkpoint_epoch = int(init_epoch if init_epoch is not None else loaded_epoch or 0)
-        if resume_training:
-            start_epoch = checkpoint_epoch + 1
-            r0.info(
-                f"Resumed source-node training from {init_ckpt_path} "
-                f"after epoch {checkpoint_epoch}"
-            )
-            return start_epoch
-
-        r0.info(
-            f"Initialized source-node weights from {init_ckpt_path} "
-            f"at epoch {checkpoint_epoch}"
-        )
-        return 1
-
-    @staticmethod
-    def _denorm(xn, mean, std):
-        return xn * std + mean
-
-    @staticmethod
-    def _renorm(x, mean, std):
-        return (x - mean) / (std + 1e-12)
-
-    def _apply_h_boundary_inplace(self, x_pred, x_gt, onehot):
-        h_mask = (onehot == torch.tensor([0, 1, 0, 0], device=onehot.device)).all(dim=1)
-        x_pred[h_mask, 0] = x_gt[h_mask, 0]
-        return x_pred
-
-    def train_batch(self, sequence, epoch):
-        one_step = len(sequence) == 1
-        k_steps = 1 if one_step else len(sequence) - 1
-
-        current_x_phys = sequence[0]["x_phys"].to(self.dist.device)
-        current_x_src = sequence[0]["x_src"].to(self.dist.device)
-        total_loss = torch.zeros((), device=self.dist.device)
-
-        self.optimizer.zero_grad()
-
-        for t in range(k_steps):
-            step = sequence[t]
-            graph = step["graph"].to(self.dist.device)
-            edge_features = edge_features_with_ghost_forcing(graph, step.get("ghost_edge_features"))
-
-            with autocast(enabled=self.amp):
-                y_pred_n = self.model(
-                    graph=graph,
-                    x_phys=current_x_phys,
-                    x_src=current_x_src,
-                    edge_features=edge_features,
-                )
-                y_gt_n = step["y_phys"].to(self.dist.device)
-                loss_t = self.criterion(y_pred_n, y_gt_n)
-
-            total_loss = total_loss + loss_t
-            if one_step:
-                break
-
-            next_step = sequence[t + 1]
-            onehot = current_x_phys[:, :4]
-            xn_t = current_x_phys[:, self.static_dim:self.static_dim + 3]
-            x_t = self._denorm(xn_t, self.mx.to(xn_t.device), self.sx.to(xn_t.device))
-
-            y_pred = self._denorm(y_pred_n, self.my.to(xn_t.device), self.sy.to(xn_t.device))
-            x_t1_pred = x_t + y_pred
-
-            xn_t1_gt = next_step["x_phys"][:, self.static_dim:self.static_dim + 3].to(self.dist.device)
-            x_t1_gt = self._denorm(xn_t1_gt, self.mx.to(xn_t.device), self.sx.to(xn_t.device))
-
-            x_t1_pred = self._apply_h_boundary_inplace(x_t1_pred, x_t1_gt, onehot)
-
-            use_tf = torch.rand(1, device=self.dist.device).item() < self.p_tf(epoch)
-            x_t1_next = x_t1_gt if use_tf else x_t1_pred
-            xn_t1_next = self._renorm(x_t1_next, self.mx.to(xn_t.device), self.sx.to(xn_t.device))
-
-            static_features = current_x_phys[:, :self.static_dim]
-            forcing_t1 = next_step["x_phys"][
-                :,
-                self.static_dim + 3:self.static_dim + self.physical_dynamic_dim,
-            ].to(self.dist.device)
-            current_x_phys = torch.cat(
-                (static_features, xn_t1_next, forcing_t1),
-                dim=1,
-            ).detach()
-            current_x_src = next_step["x_src"].to(self.dist.device)
-
-        total_loss = total_loss / k_steps
-
-        if self.amp:
-            self.scaler.scale(total_loss).backward()
-            self.scaler.step(self.optimizer)
-            self.scaler.update()
-        else:
-            total_loss.backward()
-            self.optimizer.step()
-
-        return total_loss.detach()
+    Elle vaut 1 à `pf_start_epoch`, décroît linéairement pendant `pf_warmup_epochs` époques, puis reste
+    nulle : le pushforward repart alors toujours de la prédiction.
+    """
+    warmup = cfg.get("pf_warmup_epochs", 0)
+    if warmup <= 0:
+        return 0.0
+    return max(0.0, 1.0 - max(0, epoch - cfg.pf_start_epoch) / warmup)
 
 
-def main(cfg: DictConfig, resume: bool = False):
+def train_step(model, sequence, norm, p_tf, optimizer, scaler, amp):
+    """Un pas d'optimisation sur un lot de séquences, et sa perte.
+
+    Une séquence d'un seul état s'entraîne à un pas. Une séquence de n états déroule n − 1 pas de
+    pushforward : chaque pas part de l'état prédit par le précédent, sans gradient à travers lui, et la
+    perte est la moyenne des pas. Le dernier état de la séquence n'est pas utilisé.
+    """
+    n_steps = max(1, len(sequence) - 1)
+    x_phys = sequence[0].x_phys
+    loss = 0.0
+    optimizer.zero_grad()
+    for step in range(n_steps):
+        sample = sequence[step]
+        with autocast(enabled=amp):
+            delta = model(sample, x_phys, sample.x_src, sample.edge_attr)
+            loss = loss + mse_loss(delta, sample.y)
+
+        if step + 1 < n_steps:
+            next_x_phys = sequence[step + 1].x_phys
+            if torch.rand(1, device=x_phys.device).item() < p_tf:
+                x_phys = next_x_phys
+            else:
+                with torch.no_grad():
+                    prediction = physical_state(x_phys, norm) + physical_delta(delta, norm)
+                    x_phys = next_input(x_phys, prediction, next_x_phys, norm)
+
+    loss = loss / n_steps
+    scaler.scale(loss).backward()
+    scaler.step(optimizer)
+    scaler.update()
+    return loss.item()
+
+
+def main():
+    config_name, *options = sys.argv[1:]
+    resume = "resume" in options
+    with initialize_config_dir(config_dir=str(BIN_DIR / "conf"), version_base=None):
+        cfg = compose(config_name, overrides=[option for option in options if option != "resume"])
+
     DistributedManager.initialize()
     dist = DistributedManager()
+    log = RankZeroLoggingWrapper(PythonLogger("train"), dist)
 
-    logger = PythonLogger("train")
-    r0 = RankZeroLoggingWrapper(logger, dist)
-
-    ckpt_path = Path(to_absolute_path(cfg.ckpt_path))
-    if resume and not ckpt_path.is_dir():
-        raise FileNotFoundError(f"Checkpoint directory not found: {ckpt_path}")
+    # Checkpoint de départ : son dossier et sa dernière époque entraînée, 0 sans checkpoint.
+    ckpt_dir = Path(cfg.ckpt_path)
+    init_epoch = cfg.get("init_epoch", 0)  # dernière époque à un pas, exigée avant le pushforward
     if resume:
-        resume_epoch = configure_resume(cfg, ckpt_path)
-        r0.info(f"Latest complete checkpoint: epoch {resume_epoch}")
-    if dist.rank == 0:
-        if not resume:
-            ckpt_path.mkdir(parents=True)
-        r0.info(f"Checkpoint directory: {ckpt_path}")
+        init_dir, last_epoch = ckpt_dir, max(complete_epochs(ckpt_dir), default=0)
+    elif "init_ckpt_path" in cfg:  # poids d'une autre expérience : E3 et E6 partent d'E2 et E5
+        init_dir, last_epoch = Path(cfg.init_ckpt_path), init_epoch
+    elif init_epoch:
+        raise ValueError(f"{config_name} poursuit la phase à un pas de son dossier : le lancer avec `resume`.")
+    else:
+        init_dir, last_epoch = None, 0
+    # load_checkpoint ignore sans erreur un fichier absent : l'époque de départ doit être complète.
+    if init_dir is not None and (last_epoch < init_epoch or last_epoch not in complete_epochs(init_dir)):
+        raise FileNotFoundError(
+            f"{init_dir} : aucun checkpoint complet (poids et optimiseur) à l'époque {init_epoch} ou après."
+        )
+
+    if dist.rank == 0 and not resume:
+        ckpt_dir.mkdir(parents=True)  # un nouvel entraînement n'écrit pas dans un dossier existant
+        if init_dir is not None:  # la normalisation reste celle de l'expérience de départ
+            for name in STATS_FILES:
+                shutil.copy(init_dir / name, ckpt_dir)
     if dist.world_size > 1:
         torch.distributed.barrier()
 
-    base_seed = int(getattr(cfg, "seed", 0))
-    seed_everything(base_seed + int(dist.rank))
-    r0.info(f"Seed: {base_seed} (rank-adjusted: {base_seed + int(dist.rank)})")
+    seed = cfg.seed + dist.rank
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
 
-    trainer = SourceNodeTrainer(cfg, r0)
+    dataset = TelemacDatasetWithSourceNodes(
+        cfg, cfg.train_events, cfg.sequence_length, cfg.overlap, compute_stats=init_dir is None
+    )
+    # Sur plusieurs GPU, même tirage que la campagne DGL : graine 0 sans set_epoch, donc la même
+    # permutation des séquences à chaque époque.
+    sampler = DistributedSampler(dataset, shuffle=True, seed=0, drop_last=True) if dist.world_size > 1 else None
+    dataloader = DataLoader(
+        dataset,
+        batch_size=cfg.batch_size,
+        sampler=sampler,
+        shuffle=sampler is None,
+        drop_last=sampler is None,
+        pin_memory=True,
+        num_workers=cfg.num_dataloader_workers,
+        collate_fn=collate_sequences,
+    )
+    norm = load_normalization(dataset.node_stats, dist.device)
 
-    start = time.time()
-    r0.info(f"len(dataloader) = {len(trainer.dataloader)}")
-    mode = "one-step" if trainer.sequence_length == 1 else "pushforward"
-    r0.info(f"Training ({mode}, source nodes) started...")
-
-    for epoch in range(trainer.epoch_init, cfg.epochs):
-        epoch_lr = trainer.optimizer.param_groups[0]["lr"]
-        epoch_loss = 0.0
-        for sequence in trainer.dataloader:
-            loss = trainer.train_batch(sequence, epoch)
-            epoch_loss += loss.item()
-        epoch_loss /= len(trainer.dataloader)
-
-        trainer.scheduler.step()
-
-        r0.info(
-            f"epoch: {epoch}, p_tf={trainer.p_tf(epoch):.3f}, "
-            f"lr: {epoch_lr:.3e}, "
-            f"loss: {epoch_loss:10.3e}, time/epoch: {(time.time() - start):.2f}s"
+    model = build_model(cfg).to(dist.device)
+    if dist.world_size > 1:
+        model = DistributedDataParallel(
+            model,
+            device_ids=[dist.local_rank],
+            output_device=dist.device,
+            broadcast_buffers=dist.broadcast_buffers,
+            find_unused_parameters=dist.find_unused_parameters,
         )
+    model.train()
+    optimizer = Adam(model.parameters(), lr=cfg.lr)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lambda epoch: cfg.lr_decay_rate**epoch)
+    scaler = GradScaler(enabled=cfg.amp)
+    if init_dir is not None:
+        load_checkpoint(
+            str(init_dir), models=model, optimizer=optimizer, scheduler=scheduler, scaler=scaler,
+            epoch=last_epoch, device=dist.device,
+        )
+
+    origin = "nouvel entraînement" if init_dir is None else f"suite de l'époque {last_epoch} de {init_dir}"
+    log.info(f"Graine {cfg.seed}, {origin}, poids dans {ckpt_dir}")
+    log.info(f"Optimiseur {Adam.__module__}.{Adam.__name__}, len(dataloader) = {len(dataloader)}")
+    for epoch in range(last_epoch + 1, cfg.epochs):
         start = time.time()
+        p_tf = teacher_forcing_probability(cfg, epoch)
+        lr = optimizer.param_groups[0]["lr"]
+        loss = 0.0
+        for sequence in dataloader:
+            sequence = [sample.to(dist.device) for sample in sequence]
+            loss += train_step(model, sequence, norm, p_tf, optimizer, scaler, cfg.amp)
+        scheduler.step()
+        log.info(
+            f"epoch: {epoch}, p_tf={p_tf:.3f}, lr: {lr:.3e}, "
+            f"loss: {loss / len(dataloader):10.3e}, time/epoch: {time.time() - start:.2f}s"
+        )
 
         if dist.world_size > 1:
             torch.distributed.barrier()
-        if (dist.rank == 0) and (epoch % 10 == 0):
+        if dist.rank == 0 and epoch % 10 == 0:
             save_checkpoint(
-                str(ckpt_path),
-                models=trainer.model,
-                optimizer=trainer.optimizer,
-                scheduler=trainer.scheduler,
-                scaler=trainer.scaler,
-                epoch=epoch,
+                str(ckpt_dir), models=model, optimizer=optimizer, scheduler=scheduler, scaler=scaler, epoch=epoch
             )
-            logger.info(f"Saved model on rank {dist.rank}")
-
-    r0.info("Training completed!")
+    log.info("Entraînement terminé.")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] != "resume"):
-        print("Usage: python train_push_source_nodes.py <config_name> [resume]")
-        sys.exit(1)
-
-    config_name = sys.argv[1]
-    resume = len(sys.argv) == 3
-    if config_name.endswith((".yaml", ".yml")):
-        config_name = os.path.splitext(config_name)[0]
-    conf_dir = Path(__file__).resolve().parent / "conf"
-    with hydra.initialize_config_dir(version_base=None, config_dir=str(conf_dir)):
-        cfg = hydra.compose(config_name=config_name)
-        main(cfg, resume=resume)
+    main()
