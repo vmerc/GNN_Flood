@@ -6,6 +6,7 @@ CONFIG désigne un YAML de bin/conf sans extension, par exemple papier_ghost/E9_
 reprend au dernier checkpoint du dossier de l'expérience. Un couple clé=valeur remplace une valeur du
 YAML, par exemple seed=1.
 """
+import logging
 import random
 import shutil
 import sys
@@ -29,7 +30,6 @@ from python.rollout import load_normalization, next_input, physical_delta, physi
 from python.telemac_dataset import STATS_FILES, TelemacDatasetWithSourceNodes, collate_sequences  # noqa: E402
 
 from physicsnemo.distributed.manager import DistributedManager  # noqa: E402
-from physicsnemo.launch.logging import PythonLogger, RankZeroLoggingWrapper  # noqa: E402
 from physicsnemo.launch.utils import load_checkpoint, save_checkpoint  # noqa: E402
 
 try:  # Adam de NVIDIA Apex quand l'image le fournit, celui de PyTorch sinon
@@ -99,7 +99,13 @@ def main():
 
     DistributedManager.initialize()
     dist = DistributedManager()
-    log = RankZeroLoggingWrapper(PythonLogger("train"), dist)
+    # PhysicsNeMo 1.x ne configure plus la sortie de ses loggers : sans cette ligne, aucun message INFO
+    # n'apparaît. Seul le rang 0 écrit, sur stderr, au format des logs de la campagne DGL.
+    logging.basicConfig(
+        level=logging.INFO if dist.rank == 0 else logging.WARNING, force=True,
+        format="[%(asctime)s - %(name)s - %(levelname)s] %(message)s", datefmt="%H:%M:%S",
+    )
+    log = logging.getLogger("train")
 
     # Checkpoint de départ : son dossier et sa dernière époque entraînée, 0 sans checkpoint.
     ckpt_dir = Path(cfg.ckpt_path)

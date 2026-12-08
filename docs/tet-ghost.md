@@ -76,7 +76,7 @@ Pour un autre jeu de crues, `prepare_x8_short_ghost_dataset.sh` projette sur le 
 
 ## Entraîner
 
-Après la préparation des graphes et de la section, soumets les quatre entraînements à un pas. E2 et E5 passent en premier pour produire les checkpoints de reprise. Les options `-J` identifient l’expérience dans les fichiers `.out` et `.err`.
+Après la préparation des graphes et de la section, soumets les quatre entraînements à un pas. E2 et E5 passent en premier pour produire les checkpoints de reprise. Les options `-J` identifient l’expérience dans les fichiers `.out` et `.err`. Le `.err` contient la graine, l’optimiseur utilisé et une ligne par époque avec la perte.
 
 ```bash
 for exp in E2 E5 E1 E4; do
