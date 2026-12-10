@@ -1,10 +1,12 @@
 """Évalue un checkpoint sur les crues de test de la Têt.
 
-    python eval_tet_ghost.py CONFIG [ÉPOQUE] [--one-step | --diagnostic-against CONFIG] [clé=valeur ...]
+    python eval_tet_ghost.py CONFIG [ÉPOQUE] [--one-step | --select | --diagnostic-against CONFIG] [clé=valeur ...]
 
 Sans option, le modèle est déroulé 12 h depuis le début de la fenêtre courte : MAE de h, u et v à chaque
 heure, CSI sur la grille de 25 m pour les expériences à débit global, puis rollout de 40 h sur les crues
 complètes (annexe A). `--one-step` mesure l'erreur de chaque pas depuis l'état de référence.
+`--select` choisit l'époque : MAE de h du même rollout de 12 h sur les crues de validation, pour les
+checkpoints de toutes les 10 époques de la dernière phase.
 `--diagnostic-against` compare, sommet par sommet, les erreurs de deux expériences. Un couple
 clé=valeur remplace une valeur du YAML, par exemple seed=1.
 """
@@ -51,12 +53,14 @@ def load_model(cfg, epoch, device):
     return model.to(device).eval()
 
 
-def test_dataset(cfg, sequence_length, coarse_mesh, full=False):
-    """Crues de test, avec les contrôles qui évitent une évaluation fausse sans erreur visible."""
-    if set(cfg.test_events) & set(cfg.train_events):
-        raise ValueError("Une crue de test figure parmi les crues d'entraînement.")
-    dataset = TelemacDatasetWithSourceNodes(cfg, cfg.test_events, sequence_length, full=full)
-    if dataset.sequences != [(flood, 0) for flood in range(len(cfg.test_events))]:
+def test_dataset(cfg, sequence_length, coarse_mesh, full=False, events=None):
+    """Crues de test, ou `events`, avec les contrôles qui évitent une évaluation fausse sans erreur visible."""
+    splits = (cfg.train_events, cfg.val_events, cfg.test_events)
+    if len(set().union(*splits)) != sum(map(len, splits)):
+        raise ValueError("Une crue figure deux fois parmi les crues d'entraînement, de validation et de test.")
+    events = cfg.test_events if events is None else events
+    dataset = TelemacDatasetWithSourceNodes(cfg, events, sequence_length, full=full)
+    if dataset.sequences != [(flood, 0) for flood in range(len(events))]:
         raise ValueError(f"Chaque crue de test doit fournir une seule séquence de {sequence_length} états.")
 
     # Une arête retournée ou décalée fausserait les messages : sur le maillage ×8, ses attributs
@@ -210,6 +214,20 @@ def evaluate(model, dataset, cfg, coarse_tri, device, output_dir, full=False):
 
 
 @torch.inference_mode()
+def validation_mae_h(model, dataset, cfg, device):
+    """MAE de h du rollout de 12 h, moyenne sur les heures 1 à 12 et les crues de validation."""
+    norm = load_normalization(dataset.node_stats, device)
+    steps_per_hour = round(3600 / cfg.dt_seconds)
+    errors = []
+    for index in range(len(cfg.val_events)):
+        sequence = test_sequence(dataset, index, SHORT_FIRST_STEP, device)
+        for _, prediction, target in rollout(model, sequence, norm, MAIN_HOURS * steps_per_hour, steps_per_hour):
+            errors.append((prediction[:, 0] - target[:, 0]).abs().mean().item())
+    mae = float(np.mean(errors))
+    return mae if np.isfinite(mae) else np.inf  # un rollout divergé n'est jamais retenu
+
+
+@torch.inference_mode()
 def evaluate_one_step(model, dataset, cfg, device):
     """Erreur de chaque pas de la fenêtre courte, pris isolément depuis l'état de référence."""
     norm = load_normalization(dataset.node_stats, device)
@@ -285,6 +303,7 @@ def main():
     parser.add_argument("epoch", type=int, nargs="?", default=900)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--one-step", action="store_true", help="erreur de chaque pas depuis l'état de référence")
+    modes.add_argument("--select", action="store_true", help="époque retenue sur les crues de validation")
     modes.add_argument(
         "--diagnostic-against", metavar="CONFIG", help="compare les erreurs par sommet à une autre expérience"
     )
@@ -324,6 +343,19 @@ def main():
             output_dir.mkdir(parents=True)
             rows = evaluate_one_step(model, dataset, cfg, device)
             write_results(rows, output_dir, "metrics", STATE_METRICS + ("mse_delta_norm",), time_column="start_time_h")
+        elif args.select:
+            dataset = test_dataset(cfg, n_steps + 1, coarse_mesh, events=cfg.val_events)
+            output_dir /= "selection"
+            output_dir.mkdir(parents=True)
+            rows = []
+            for epoch in range(cfg.get("init_epoch", 0) + 10, cfg.epochs, 10):  # dernière phase seulement
+                rows.append((epoch, validation_mae_h(load_model(cfg, epoch, device), dataset, cfg, device)))
+                print(f"Époque {epoch} : MAE h de validation {rows[-1][1]:.5f} m")
+            with open(output_dir / "selection.csv", "w", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(("epoch", "val_mae_h"))
+                writer.writerows(rows)
+            print(f"Époque retenue : {min(rows, key=lambda row: row[1])[0]}")
         else:
             model = load_model(cfg, args.epoch, device)
             dataset = test_dataset(cfg, n_steps + 1, coarse_mesh)

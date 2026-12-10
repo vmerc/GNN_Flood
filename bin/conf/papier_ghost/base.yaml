@@ -14,7 +14,8 @@ multimesh_path: ${graph_dir}/Multimesh_8_32.pt  # Arêtes des niveaux ×8, ×16 
 graph_path: ${graph_dir}/Mesh8_base.pt
 inlet_node_lists: [[12770]]  # nœuds ×8 reliés au ghost node de chaque entrée de débit
 
-# Découpage historique : 40 crues d'entraînement, dans l'ordre de la campagne, et 16 crues de test.
+# Protocole 2 (décision du 9 décembre 2026) : les 40 crues d'entraînement historiques, dans l'ordre de la
+# campagne, moins 8 crues de validation, et les 16 crues de test historiques.
 train_events:
   - Group_3_peak_1400
   - Group_2_peak_2800
@@ -24,16 +25,11 @@ train_events:
   - Group_2_peak_2200
   - Group_4_peak_2800
   - Group_4_peak_3400
-  - Group_3_peak_2400
-  - Group_2_peak_2000
-  - Group_1_peak_2800
-  - Group_3_peak_2000
   - Group_3_peak_3600
   - Group_4_peak_1400
   - Group_3_peak_1200
   - Group_4_peak_3600
   - Group_1_peak_1600
-  - Group_2_peak_2400
   - Group_4_peak_1800
   - Group_1_peak_1800
   - Group_3_peak_1000
@@ -44,18 +40,25 @@ train_events:
   - Group_2_peak_3000
   - Group_1_peak_1000
   - Group_2_peak_3200
-  - Group_4_peak_2200
   - Group_2_peak_1800
   - Group_3_peak_1600
   - Group_3_peak_2600
   - Group_2_peak_3400
-  - Group_1_peak_3400
   - Group_3_peak_3200
   - Group_3_peak_1800
-  - Group_4_peak_2400
   - Group_1_peak_3600
   - Group_4_peak_1600
   - Group_4_peak_3200
+# Tirées par random.Random(0), 2 par groupe, hors crues FLUX et hors pics extrêmes de l'entraînement historique.
+val_events:
+  - Group_1_peak_2800
+  - Group_1_peak_3400
+  - Group_2_peak_2000
+  - Group_2_peak_2400
+  - Group_3_peak_2000
+  - Group_3_peak_2400
+  - Group_4_peak_2200
+  - Group_4_peak_2400
 test_events:
   - Group_1_peak_2600
   - Group_2_peak_1000

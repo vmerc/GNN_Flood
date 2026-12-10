@@ -6,6 +6,7 @@
 #SBATCH -p small
 #SBATCH --ntasks=8
 #SBATCH --ntasks-per-node=2
+#SBATCH --cpus-per-task=8
 #SBATCH --time=04:00:00
 
 set -euo pipefail
@@ -34,5 +35,7 @@ pyg_env=/work/m24046/m24046mrcr/gnn_flood_env
 
 module load gnu/11.2.0
 module load openmpi/gnu/4.1.4-gpu
-srun --kill-on-bad-exit=1 apptainer exec --bind /tmpdir,/work --env PYTHONUSERBASE="$pyg_env" --pwd "$bin_dir" --nv "$image" \
+# srun n'hérite pas de --cpus-per-task : sans lui, chaque tâche est liée à un seul cœur, que NCCL partage
+# avec la boucle d'entraînement, et un pas sur 4 nœuds passe de 59 à 205 ms (jobs 141199 et 141275).
+srun --kill-on-bad-exit=1 --cpus-per-task="$SLURM_CPUS_PER_TASK" apptainer exec --bind /tmpdir,/work --env PYTHONUSERBASE="$pyg_env" --pwd "$bin_dir" --nv "$image" \
   python -u train_push_source_nodes.py "$@"

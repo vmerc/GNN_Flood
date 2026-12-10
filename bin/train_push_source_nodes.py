@@ -140,9 +140,8 @@ def main():
     dataset = TelemacDatasetWithSourceNodes(
         cfg, cfg.train_events, cfg.sequence_length, cfg.overlap, compute_stats=init_dir is None
     )
-    # Sur plusieurs GPU, même tirage que la campagne DGL : graine 0 sans set_epoch, donc la même
-    # permutation des séquences à chaque époque.
-    sampler = DistributedSampler(dataset, shuffle=True, seed=0, drop_last=True) if dist.world_size > 1 else None
+    # Sur plusieurs GPU, l'ordre des séquences dépend de la graine et change à chaque époque (set_epoch).
+    sampler = DistributedSampler(dataset, shuffle=True, seed=cfg.seed, drop_last=True) if dist.world_size > 1 else None
     dataloader = DataLoader(
         dataset,
         batch_size=cfg.batch_size,
@@ -182,6 +181,8 @@ def main():
         p_tf = teacher_forcing_probability(cfg, epoch)
         lr = optimizer.param_groups[0]["lr"]
         loss = 0.0
+        if sampler is not None:
+            sampler.set_epoch(epoch)
         for sequence in dataloader:
             sequence = [sample.to(dist.device) for sample in sequence]
             loss += train_step(model, sequence, norm, p_tf, optimizer, scaler, cfg.amp)

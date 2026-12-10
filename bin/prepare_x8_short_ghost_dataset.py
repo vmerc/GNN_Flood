@@ -38,7 +38,7 @@ def read_state(result, record):
 def main():
     cfg = OmegaConf.load(BIN_DIR / "conf" / "papier_ghost" / "base.yaml")
     fine_dir = Path(cfg.fine_res_dir)
-    events = [*cfg.train_events, *cfg.test_events]
+    events = [*cfg.train_events, *cfg.val_events, *cfg.test_events]
     for full in (True, False):
         trajectory_path(cfg.dataset_dir, events[0], full).parent.mkdir(parents=True)  # jamais d'écrasement
 
