@@ -3,8 +3,8 @@
     python eval_tet_ghost.py CONFIG [ÉPOQUE] [--one-step | --select | --diagnostic-against CONFIG] [clé=valeur ...]
 
 Sans option, le modèle est déroulé 12 h depuis le début de la fenêtre courte : MAE de h, u et v à chaque
-heure, CSI sur la grille de 25 m pour les expériences à débit global, puis rollout de 40 h sur les crues
-complètes (annexe A). `--one-step` mesure l'erreur de chaque pas depuis l'état de référence.
+heure, CSI sur la grille de 25 m pour les expériences à débit global (avec le plafond de projection, CSI de
+la cible ×8 sans GNN), puis rollout de 40 h sur les crues complètes (annexe A). `--one-step` mesure l'erreur de chaque pas depuis l'état de référence.
 `--select` choisit l'époque : MAE de h du même rollout de 12 h sur les crues de validation, pour les
 checkpoints de toutes les 10 époques de la dernière phase.
 `--diagnostic-against` compare, sommet par sommet, les erreurs de deux expériences. Un couple
@@ -39,7 +39,7 @@ LONG_EXPERIMENTS = {"E5", "E6", "E7", "E8", "E8_point", "E9"}  # évaluées auss
 GRID_STEP_M = 25.0
 THRESHOLDS = (0.05, 0.30)  # seuils d'inondation du CSI, en mètres
 STATE_METRICS = ("mae_h", "mae_u", "mae_v")
-CSI_METRICS = ("csi_5cm", "csi_30cm")
+CSI_METRICS = ("csi_5cm", "csi_30cm", "csi_5cm_proj", "csi_30cm_proj")  # _proj : plafond de projection
 MAP_EVENT = "Group_3_peak_3400"  # figure 8 : carte d'inondation à 6 h
 LONG_MAP_EVENT = "Group_3_peak_2800"  # figure 10 : cartes du rollout de 40 h
 LONG_MAP_HOURS = (6, 12, 24, 36)
@@ -197,6 +197,10 @@ def evaluate(model, dataset, cfg, coarse_tri, device, output_dir, full=False):
                             x=grid[0][0], y=grid[1][:, 0], valid=valid,
                             flooded=flooded, reference_flooded=reference_flooded, csi=csi[-1],
                         )
+                # Plafond de projection : CSI de la cible ×8, TELEMAC projeté sans GNN, interpolé de la même façon.
+                depth = target[:, 0].cpu().numpy().astype(np.float64)
+                projected = interpolate_on_grid(coarse_tri, depth, grid=grid)[0].filled(np.nan)
+                csi += [critical_success_index((projected >= t) & valid, (reference >= t) & valid) for t in THRESHOLDS]
             if figure10 and event == LONG_MAP_EVENT and hour in LONG_MAP_HOURS:
                 flooded = prediction[:, 0].cpu().numpy() >= 0.10
                 reference_flooded = target[:, 0].cpu().numpy() >= 0.10
